@@ -15,7 +15,12 @@ from risk.position_sizing import size_position, DailyRiskState, RiskDecision
 from services.delta_account_service import DeltaAccountService, DeltaAccountState
 from services.delta_instrument_service import DeltaInstrumentService
 from services.delta_reconciliation_service import DeltaReconciliationService, LiveOrderRecord
-from journal.orb_journal import send_telegram_alert
+from journal.orb_journal import send_telegram_alert, send_email_alert
+from journal.trade_analysis import TradeAnalysisJournal
+from services.trade_review_service import (
+    record_and_notify_live_entry,
+    reconcile_live_trades,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +44,7 @@ class BaseExecutionEngine(ABC):
         candle_timestamp: str,
         equity: Optional[float] = None,
         notes: str = "",
+        trade_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Execute a trade setup according to the engine's operational mode."""
         pass
@@ -54,6 +60,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
         account_service: Optional[DeltaAccountService] = None,
         instrument_service: Optional[DeltaInstrumentService] = None,
         reconciliation_service: Optional[DeltaReconciliationService] = None,
+        trade_journal: Optional[TradeAnalysisJournal] = None,
     ):
         self.cfg = cfg or default_orb_settings
         self.client = client or DeltaExchangeClient(
@@ -65,6 +72,14 @@ class DeltaLiveExecutor(BaseExecutionEngine):
         self.account_service = account_service or DeltaAccountService(client=self.client, cfg=self.cfg)
         self.instrument_service = instrument_service or DeltaInstrumentService(cfg=self.cfg)
         self.reconciliation_service = reconciliation_service or DeltaReconciliationService(cfg=self.cfg)
+        if trade_journal is not None:
+            self.trade_journal = trade_journal
+        elif self.cfg.journal_path != default_orb_settings.journal_path:
+            self.trade_journal = TradeAnalysisJournal(path=self.cfg.journal_path)
+        elif self.cfg.state_path != default_orb_settings.state_path:
+            self.trade_journal = TradeAnalysisJournal(path=self.cfg.state_path.parent / "orb_journal.sqlite3")
+        else:
+            self.trade_journal = TradeAnalysisJournal(path=self.cfg.journal_path)
         self.risk_state = DailyRiskState(path=self.cfg.state_path, cfg=self.cfg)
         self._ratcheted_positions: set = set()
         self._position_initial_sl: Dict[str, float] = {}
@@ -175,6 +190,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
         candle_timestamp: str,
         equity: Optional[float] = None,
         notes: str = "",
+        trade_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Execute a real live order on Delta Exchange with attached protective bracket SL/TP."""
         clean_dir = str(direction).strip().upper() if direction else ""
@@ -312,6 +328,37 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 except Exception as tg_err:
                     logger.warning("Telegram notification failed: %s", tg_err)
 
+                try:
+                    ctx_payload = dict(trade_context or {})
+                    if notes and not ctx_payload.get("signal_reason"):
+                        ctx_payload["signal_reason"] = notes
+                    if not ctx_payload.get("strategy_name"):
+                        ctx_payload["strategy_name"] = getattr(self.cfg, "strategy_type", "HTF_SWING_BREAKOUT")
+                    acc_state = details.get("account_state")
+                    eq_val = float(acc_state.equity) if acc_state and acc_state.equity is not None else equity
+                    risk_usd_val = getattr(risk_dec, "estimated_loss_at_sl", None)
+                    if risk_usd_val is None:
+                        risk_usd_val = getattr(risk_dec, "risk_cash", None)
+                    record_and_notify_live_entry(
+                        journal=self.trade_journal,
+                        client_order_id=client_order_id,
+                        exchange_order_id=exchange_id,
+                        symbol=symbol,
+                        direction=clean_dir,
+                        candle_timestamp=candle_timestamp,
+                        entry_price=aligned_entry,
+                        stop_loss=aligned_sl,
+                        take_profit=aligned_tp,
+                        lots=int(risk_dec.lots),
+                        order_status=status,
+                        risk_usd=float(risk_usd_val) if risk_usd_val is not None else None,
+                        account_equity=eq_val,
+                        trade_context=ctx_payload,
+                        mode=self.cfg.mode,
+                    )
+                except Exception as tj_err:
+                    logger.warning("Trade journal/email notification failed: %s", tj_err)
+
                 return {
                     "success": True,
                     "client_order_id": client_order_id,
@@ -431,6 +478,30 @@ class DeltaLiveExecutor(BaseExecutionEngine):
     def reconcile_all_pending(self) -> List[LiveOrderRecord]:
         """Reconcile all unconfirmed or pending orders with the exchange."""
         return self.reconciliation_service.reconcile_all_pending(self.client)
+
+    def reconcile_closed_trades(self) -> List[Dict[str, Any]]:
+        """Detect closed or cancelled live trades, log realized outcome + review, and send alerts."""
+        try:
+            _, _, specs = self.instrument_service.validate_for_strategy(self.cfg.symbol)
+            product_id = int(specs.product_id) if specs else int(self.cfg.product_id)
+            settling_asset = specs.settling_asset if specs else "USD"
+            contract_value = float(specs.contract_value) if specs else float(self.cfg.contract_size_xaut)
+        except Exception:
+            product_id = int(self.cfg.product_id)
+            settling_asset = "USD"
+            contract_value = float(self.cfg.contract_size_xaut)
+
+        return reconcile_live_trades(
+            journal=self.trade_journal,
+            reconciliation_service=self.reconciliation_service,
+            account_service=self.account_service,
+            client=self.client,
+            symbol=self.cfg.symbol,
+            product_id=product_id,
+            settling_asset=settling_asset,
+            contract_value=contract_value,
+            mode=self.cfg.mode,
+        )
 
     def manage_open_positions(self, current_price: float) -> Optional[str]:
         """Audit live position excursion and ratchet stop-loss to Breakeven when reaching threshold R."""

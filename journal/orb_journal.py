@@ -183,3 +183,86 @@ class ORBJournal:
             df = pd.read_sql_query("SELECT * FROM orb_events ORDER BY id ASC", conn)
         df.to_csv(out, index=False)
         return out
+
+
+def _is_placeholder_value(val: str) -> bool:
+    v = (val or "").strip()
+    return (not v) or (v.startswith("<") and v.endswith(">"))
+
+
+def send_email_alert(
+    subject: str,
+    body: str,
+    to_email: Optional[str] = None,
+    smtp_host: Optional[str] = None,
+    smtp_port: Optional[int] = None,
+    smtp_username: Optional[str] = None,
+    smtp_password: Optional[str] = None,
+    from_email: Optional[str] = None,
+    use_ssl: Optional[bool] = None,
+    timeout: int = 10,
+) -> bool:
+    """Send an optional email notification using stdlib smtplib (returns False safely when disabled/unconfigured)."""
+    import os
+    import smtplib
+    import ssl
+    from email.message import EmailMessage
+
+    enabled_raw = os.getenv("ALERT_EMAIL_ENABLED", "").strip().lower()
+    explicit_creds = bool(smtp_username and smtp_password and to_email)
+    if enabled_raw in {"0", "false", "no", "off"} and not explicit_creds:
+        return False
+
+    user = (smtp_username if smtp_username is not None else os.getenv("SMTP_USERNAME", "")).strip()
+    password = (smtp_password if smtp_password is not None else os.getenv("SMTP_PASSWORD", "")).strip()
+    recipients_raw = (to_email if to_email is not None else os.getenv("ALERT_EMAIL_TO", "")).strip()
+    host = (smtp_host if smtp_host is not None else os.getenv("SMTP_HOST", "smtp.gmail.com")).strip()
+    sender = (from_email if from_email is not None else os.getenv("ALERT_EMAIL_FROM", "")).strip() or user
+
+    if _is_placeholder_value(host) or _is_placeholder_value(user) or _is_placeholder_value(password) or _is_placeholder_value(recipients_raw):
+        return False
+
+    recipients = [addr.strip() for addr in recipients_raw.split(",") if addr.strip()]
+    if not recipients:
+        return False
+
+    if smtp_port is not None:
+        port = int(smtp_port)
+    else:
+        try:
+            port = int(os.getenv("SMTP_PORT", "587").strip() or "587")
+        except ValueError:
+            port = 587
+
+    if use_ssl is not None:
+        ssl_enabled = bool(use_ssl)
+    else:
+        ssl_raw = os.getenv("SMTP_USE_SSL", "").strip().lower()
+        ssl_enabled = (ssl_raw in {"1", "true", "yes", "on"}) or (port == 465 and ssl_raw not in {"0", "false", "no"})
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = ", ".join(recipients)
+    msg.set_content(body)
+
+    try:
+        ssl_context = ssl.create_default_context()
+        if ssl_enabled:
+            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ssl_context) as server:
+                server.login(user, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=timeout) as server:
+                server.ehlo()
+                server.starttls(context=ssl_context)
+                server.ehlo()
+                server.login(user, password)
+                server.send_message(msg)
+        return True
+    except Exception as exc:
+        err_msg = str(exc)
+        if password:
+            err_msg = err_msg.replace(password, "***")
+        print(f"[EmailAlert] Failed to send email alert ({type(exc).__name__}): {err_msg}")
+        return False

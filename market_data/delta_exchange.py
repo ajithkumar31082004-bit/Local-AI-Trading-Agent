@@ -254,4 +254,27 @@ class DeltaExchangeClient:
         except Exception as exc:
             return {"success": False, "error": str(exc), "status_code": 0}
 
+    def get_fills(self, product_id: Optional[int] = None, page_size: int = 50) -> Dict[str, Any]:
+        """Fetch recent authenticated trade fills from Delta Exchange (/v2/fills)."""
+        if not self.api_key or not self.api_secret:
+            return {"success": False, "error": "API credentials missing."}
+        path = "/v2/fills"
+        params: Dict[str, Any] = {"page_size": int(page_size)}
+        if product_id is not None:
+            params["product_id"] = int(product_id)
+        query_string = "&".join(f"{k}={v}" for k, v in params.items())
+        headers = self._get_headers("GET", path, query_string=query_string)
+        try:
+            res = requests.get(f"{self.base_url}{path}", headers=headers, params=params, timeout=10)
+            if res.status_code == 200:
+                data = res.json()
+                return {"success": True, "result": data.get("result", []), "status_code": res.status_code}
+            return {
+                "success": False,
+                "error": f"Fills lookup failed with HTTP {res.status_code}: {res.text[:120]}",
+                "status_code": res.status_code,
+            }
+        except Exception as exc:
+            return {"success": False, "error": str(exc), "status_code": 0}
+
 

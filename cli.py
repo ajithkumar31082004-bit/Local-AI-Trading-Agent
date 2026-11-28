@@ -14,7 +14,9 @@ from strategy.orb_ema_volume import evaluate_orb
 from strategy.trend_following import evaluate_trend_following
 from indicators.orb_indicators import add_orb_indicators
 from risk.position_sizing import size_position, DailyRiskState
-from journal.orb_journal import ORBJournal
+from journal.orb_journal import ORBJournal, send_email_alert
+from journal.trade_analysis import TradeAnalysisJournal
+from services.trade_review_service import extract_trade_context
 from backtest.orb_backtest import run_backtest
 from zoneinfo import ZoneInfo
 from datetime import time as time_of_day
@@ -96,6 +98,13 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                 sig.direction, sig.entry, sig.sl, sig.tp, sig.r_multiple = "NO TRADE", None, None, None, 0.0
                 sig.reason = risk_result.reason
             elif reserve_alert:
+                trade_context = extract_trade_context(
+                    frame,
+                    sig,
+                    risk_result=risk_result,
+                    strategy_name=chosen_strat,
+                    account_equity=effective_equity,
+                )
                 if settings.mode == "LIVE":
                     executor = DeltaLiveExecutor()
                     exec_res = executor.execute_trade(
@@ -105,6 +114,8 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                         stop_loss=sig.sl,
                         take_profit=sig.tp,
                         candle_timestamp=sig.timestamp,
+                        notes=sig.reason,
+                        trade_context=trade_context,
                     )
                     print("\n" + "#" * 70)
                     print(f"LIVE EXECUTION STATUS: {exec_res.get('status')}")
@@ -184,10 +195,21 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
     print(f"\nDaily Risk Status: {guard_msg}")
     print(f"  Trades Today: {state_data.get('trades', 0)}/{settings.max_trades_per_day} | Realized P&L: {state_data.get('realized_pnl', 0.0) * 100:.2f}%")
 
+    trade_ctx_extra = extract_trade_context(
+        frame,
+        sig,
+        risk_result=risk_result,
+        strategy_name=chosen_strat,
+        account_equity=effective_equity,
+    ) if sig.direction != "NO TRADE" else None
+
     ORBJournal().log(
         "signal" if sig.direction != "NO TRADE" else "skipped_setup",
         sig,
-        extra={"risk": risk_result.to_dict() if risk_result else None},
+        extra={
+            "risk": risk_result.to_dict() if risk_result else None,
+            "trade_context": trade_ctx_extra,
+        },
     )
 
     print("\n" + get_mode_banner(settings.mode, settings.kill_switch_active))
@@ -241,6 +263,14 @@ def main():
     # 6. Journal export
     j_cmd = sub.add_parser("journal-export", help="Export SQLite journal records to CSV")
     j_cmd.add_argument("--out", default="data/orb_journal_export.csv", help="Output CSV path")
+    j_cmd.add_argument("--trades", action="store_true", help="Export structured trade_analysis (reasons + outcomes) instead of raw orb_events")
+
+    # 6b. Post-trade analysis & email verification
+    an_cmd = sub.add_parser("analyze-trades", help="Review stored trade entry rationales, wins/losses, and improvement notes")
+    an_cmd.add_argument("--limit", type=int, default=50, help="Number of recent trades to include")
+    an_cmd.add_argument("--csv", default=None, help="Optional CSV path to export trade_analysis records")
+
+    sub.add_parser("test-email", help="Send a test email using configured SMTP_* / ALERT_EMAIL_* environment variables")
 
     # 7. Account verification (read-only)
     acc_cmd = sub.add_parser("account", help="Inspect verified real Delta Exchange equity and margin (read-only)")
@@ -379,6 +409,16 @@ def main():
                         if ratchet_msg:
                             print(f"\n[{now_dt.strftime('%H:%M:%S')}] 🛡️ {ratchet_msg}")
 
+                        closed_trades = executor.reconcile_closed_trades()
+                        for ct in closed_trades:
+                            print(
+                                f"\n[{now_dt.strftime('%H:%M:%S')}] [TRADE CLOSED - {ct.get('outcome_label')}] "
+                                f"{ct.get('direction')} {ct.get('symbol')} | "
+                                f"Net P&L: ${float(ct.get('net_pnl_usd') or 0.0):+.4f} "
+                                f"({ct.get('realized_r', 0.0):+.2f}R) via {ct.get('exit_reason')}\n"
+                                f"  Review: {ct.get('post_trade_review')}"
+                            )
+
                 except DeltaCandleError as exc:
                     print(f"\n[{now_dt.strftime('%H:%M:%S')}] Market data temporarily unavailable: {exc}")
                 except Exception as exc:
@@ -463,8 +503,50 @@ def main():
         print(json.dumps(state, indent=2))
 
     elif args.command == "journal-export":
-        out_path = ORBJournal().export_csv(args.out)
+        if getattr(args, "trades", False):
+            out_path = TradeAnalysisJournal().export_csv(args.out)
+        else:
+            out_path = ORBJournal().export_csv(args.out)
         print(f"Journal successfully exported to: {out_path}")
+
+    elif args.command == "analyze-trades":
+        tj = TradeAnalysisJournal()
+        summary = tj.summarize_performance(limit=args.limit)
+        print("\n" + "=" * 70)
+        print("POST-TRADE ANALYSIS & IMPROVEMENT REPORT")
+        print("=" * 70)
+        print(json.dumps(summary, indent=2))
+        trades = tj.recent_trades(limit=min(args.limit, 20))
+        if trades:
+            print("\nRECENT TRADES:")
+            for t in trades:
+                net = t.get("net_pnl_usd")
+                pnl_str = f"${float(net):+.4f}" if net is not None else "OPEN"
+                r_str = f"{float(t['realized_r']):+.2f}R" if t.get("realized_r") is not None else "-"
+                print(
+                    f"  #{t['id']} [{t['status']}/{t.get('outcome_label')}] {t['direction']} {t['symbol']} "
+                    f"@ {t.get('actual_entry_price') or t.get('entry_price')} -> {t.get('exit_price') or '-'} | "
+                    f"{pnl_str} ({r_str}) | Why: {t.get('signal_reason')}"
+                )
+                if t.get("post_trade_review"):
+                    print(f"     Review: {t['post_trade_review']}")
+        if getattr(args, "csv", None):
+            csv_path = tj.export_csv(args.csv)
+            print(f"\nExported trade analysis CSV to: {csv_path}")
+
+    elif args.command == "test-email":
+        ok = send_email_alert(
+            subject=f"[TEST ALERT] {settings.symbol} Trading Bot Email Configured",
+            body=(
+                f"This is a verification email from Local-AI-Trading-Agent.\n"
+                f"Mode: {settings.mode} | Symbol: {settings.symbol} | Strategy: {settings.strategy_type}\n"
+                f"Live trade entries and closed-trade gain/loss reports will be delivered to this inbox."
+            ),
+        )
+        if ok:
+            print("[OK] Test email sent successfully!")
+        else:
+            print("[!] Email not sent. Check ALERT_EMAIL_ENABLED, SMTP_USERNAME, SMTP_PASSWORD, and ALERT_EMAIL_TO in .env.")
 
     elif args.command == "backtest":
         frame = load_candles_csv(args.path, settings.timezone)
