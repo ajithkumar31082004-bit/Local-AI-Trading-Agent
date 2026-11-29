@@ -173,8 +173,9 @@ def run_backtest(
             from strategy.arbitrator import evaluate_arbitrated_portfolio
             strategy_eval_fn = evaluate_arbitrated_portfolio
         elif strat_type in {"ADAPTIVE", "META", "META_ADAPTIVE"}:
-            from services.adaptive_meta_engine import evaluate_adaptive_portfolio
-            strategy_eval_fn = evaluate_adaptive_portfolio
+            from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner, select_adaptive_signal
+            _bt_learner = AdaptiveStrategyMetaLearner(cfg=cfg)
+            strategy_eval_fn = lambda f, c: select_adaptive_signal(f, c, meta_learner=_bt_learner).winning_signal
         else:
             strategy_eval_fn = evaluate_orb
     else:

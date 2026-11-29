@@ -44,6 +44,7 @@ class StrategyModule:
     default_prior_weight: float = 1.0
     enabled_by_default: bool = True
     default_suspension_reason: str = ""
+    self_regime_gated: bool = False
     tunable_bounds: Dict[str, Tuple[float, float]] = field(default_factory=dict)
 
 
@@ -53,6 +54,7 @@ DEFAULT_STRATEGY_REGISTRY: Dict[str, StrategyModule] = {
         evaluator=evaluate_htf_swing_breakout,
         allowed_regimes=(MarketRegime.TRENDING_BULLISH, MarketRegime.VOLATILE_BREAKOUT),
         default_prior_weight=1.15,
+        self_regime_gated=True,
         tunable_bounds={"min_adx_1h": (18.0, 24.0), "min_vol_ratio": (1.0, 1.4)},
     ),
     "TREND_FOLLOWING": StrategyModule(
@@ -77,7 +79,9 @@ DEFAULT_STRATEGY_REGISTRY: Dict[str, StrategyModule] = {
         name="ATR_COMPRESSION_BREAKOUT",
         evaluator=evaluate_atr_compression_breakout,
         allowed_regimes=(MarketRegime.VOLATILE_BREAKOUT, MarketRegime.TRENDING_BULLISH, MarketRegime.TRENDING_BEARISH),
-        default_prior_weight=0.9,
+        default_prior_weight=0.0,
+        enabled_by_default=False,
+        default_suspension_reason="Disabled by default: negative historical expectancy (PF 0.89) pending positive walk-forward validation.",
     ),
     "BB_RSI_MEAN_REVERSION": StrategyModule(
         name="BB_RSI_MEAN_REVERSION",
@@ -495,7 +499,12 @@ def select_adaptive_signal(
             quality_score=0.0,
         )
 
-    if regime_val in {"SHOCK_CRASH", "UNCERTAIN", "UNKNOWN"} or regime_res.confidence < 0.60:
+    is_warming_up = (
+        "WARMING_UP" in regime_res.rationale
+        or regime_res.metrics.get("readiness", {}).get("state") == "WARMING_UP"
+        or "Insufficient" in regime_res.rationale
+    )
+    if regime_val == "SHOCK_CRASH" or is_warming_up:
         code = "SHOCK_CRASH_BLOCKED" if regime_val == "SHOCK_CRASH" else "REGIME_UNCERTAIN"
         msg = f"NO TRADE: adaptive selector paused under regime {regime_val} ({regime_res.rationale})."
         raw_signals = {name: _dummy_signal(name, msg, code) for name in learner.registry.keys()}
@@ -507,6 +516,8 @@ def select_adaptive_signal(
             rejected_strategies=[(n, code) for n in learner.registry.keys()],
             decision=code,
         )
+
+    low_conf_uncertain = regime_val in {"UNCERTAIN", "UNKNOWN"} or regime_res.confidence < 0.60
 
     raw_signals: Dict[str, Signal] = {}
     rejected: List[Tuple[str, str]] = []
@@ -522,9 +533,16 @@ def select_adaptive_signal(
     )
 
     for name, mod in learner.registry.items():
-        if regime_res.regime not in mod.allowed_regimes:
-            raw_signals[name] = _dummy_signal(name, f"NO TRADE: disallowed in {regime_val}.", f"DISALLOWED_IN_{regime_val}")
-            rejected.append((name, f"DISALLOWED_IN_{regime_val}"))
+        if mod.self_regime_gated:
+            # Self-gated HTF modules enforce their own 1h trend + ADX filter; only block on TRENDING_BEARISH / SHOCK_CRASH
+            if regime_res.regime == MarketRegime.TRENDING_BEARISH:
+                raw_signals[name] = _dummy_signal(name, "NO TRADE: disallowed in TRENDING_BEARISH.", "DISALLOWED_IN_TRENDING_BEARISH")
+                rejected.append((name, "DISALLOWED_IN_TRENDING_BEARISH"))
+                continue
+        elif low_conf_uncertain or (regime_res.regime not in mod.allowed_regimes):
+            code = "REGIME_UNCERTAIN" if low_conf_uncertain else f"DISALLOWED_IN_{regime_val}"
+            raw_signals[name] = _dummy_signal(name, f"NO TRADE: disallowed in {regime_val}.", code)
+            rejected.append((name, code))
             continue
 
         suspended, susp_reason = learner.is_suspended(name)

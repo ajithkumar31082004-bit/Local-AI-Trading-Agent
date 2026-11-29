@@ -613,6 +613,21 @@ def main():
                 close_at_eod=(os.getenv("ORB_CLOSE_AT_EOD", "false").lower() == "true"),
             )
             title = "XAUTUSD HTF SWING BREAKOUT (1h Trend + 15m Donchian) BACKTEST RESULTS"
+        elif strat in ("ADAPTIVE", "META", "META_ADAPTIVE"):
+            from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner, select_adaptive_signal
+            bt_cfg = dataclasses.replace(
+                settings,
+                strategy_type="ADAPTIVE",
+                close_at_eod=(os.getenv("ORB_CLOSE_AT_EOD", "false").lower() == "true"),
+            )
+            _learner = AdaptiveStrategyMetaLearner(cfg=bt_cfg)
+            strat_fn = lambda f, c: select_adaptive_signal(f, c, meta_learner=_learner).winning_signal
+            title = "XAUTUSD ADAPTIVE META-LEARNER PORTFOLIO BACKTEST RESULTS"
+        elif strat in ("PORTFOLIO", "MULTI", "MULTI_STRATEGY", "ARBITRATED"):
+            from strategy.arbitrator import evaluate_arbitrated_portfolio
+            strat_fn = evaluate_arbitrated_portfolio
+            bt_cfg = dataclasses.replace(settings, strategy_type="PORTFOLIO")
+            title = "XAUTUSD STATIC ARBITRATED PORTFOLIO BACKTEST RESULTS"
         else:
             strat_fn = evaluate_orb
             title = "XAUTUSD ORB STRATEGY BACKTEST RESULTS"

@@ -41,6 +41,9 @@ def test_meta_learner_disables_negative_edge_defaults_and_suspends_losers(tmp_pa
     assert learner.get_strategy_weight("BB_RSI_MEAN_REVERSION") == 0.0
     assert learner.is_suspended("LIQUIDITY_SWEEP")[0] is True
     assert learner.get_strategy_weight("LIQUIDITY_SWEEP") == 0.0
+    assert learner.is_suspended("ATR_COMPRESSION_BREAKOUT")[0] is True
+    assert learner.get_strategy_weight("ATR_COMPRESSION_BREAKOUT") == 0.0
+    assert DEFAULT_STRATEGY_REGISTRY["HTF_SWING_BREAKOUT"].self_regime_gated is True
 
     trades = []
     # 6 losing ORB trades -> must auto-suspend an initially-enabled strategy
