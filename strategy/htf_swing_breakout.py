@@ -90,13 +90,23 @@ def evaluate_htf_swing_breakout(
     if frame is None or frame.empty:
         return _no_trade("NO TRADE: no candle data available.", "NO_CANDLE_DATA")
 
+    if len(frame) < 620:
+        return _no_trade("NO TRADE: insufficient 5m history for 1h EMA50 convergence (need >= 620 bars).", "INSUFFICIENT_CANDLES")
+
+    # Fast pre-check on last timestamp BEFORE copying/resampling 900 bars (skips ~67% of 5m calls cleanly)
+    if isinstance(frame.index, pd.DatetimeIndex):
+        ts_last = pd.Timestamp(frame.index[-1])
+        ts_local = ts_last.tz_localize(cfg.timezone) if ts_last.tzinfo is None else ts_last.tz_convert(cfg.timezone)
+        if (ts_local - ts_local.floor("15min")).total_seconds() != 600:
+            return _no_trade("NO TRADE: waiting for current 15m bar close.", "WAITING_FOR_15M_CLOSE")
+
     # Prepare up to 900 trailing 5m bars (~75 completed 1h bars for EMA50 + ADX14 convergence)
     raw = frame.iloc[-900:] if len(frame) > 900 else frame
     if isinstance(raw.index, pd.DatetimeIndex) and {"Open", "High", "Low", "Close", "Volume"}.issubset(raw.columns):
         df_5m = raw.copy()
         if df_5m.index.tz is None:
             df_5m.index = df_5m.index.tz_localize(cfg.timezone)
-        else:
+        elif str(df_5m.index.tz) != str(cfg.timezone):
             df_5m.index = df_5m.index.tz_convert(cfg.timezone)
     else:
         out = raw.copy()

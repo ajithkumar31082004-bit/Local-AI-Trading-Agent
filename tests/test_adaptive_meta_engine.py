@@ -1,5 +1,6 @@
 """Tests for modular dynamic strategy selection, Bayesian meta-learning, and self-retraining."""
 from datetime import datetime, timedelta, timezone
+import json
 import sys
 from types import SimpleNamespace
 import pandas as pd
@@ -59,6 +60,14 @@ def test_meta_learner_disables_negative_edge_defaults_and_suspends_losers(tmp_pa
     # Negative-edge defaults remain suspended when trades_seen == 0
     assert state.strategy_stats["BB_RSI_MEAN_REVERSION"]["suspended"] is True
     assert state.strategy_stats["LIQUIDITY_SWEEP"]["suspended"] is True
+
+    # Verify _load_state enforces registry default suspension even over stale on-disk JSON (trades_seen=0)
+    stale_payload = json.loads(state_file.read_text(encoding="utf-8"))
+    stale_payload["strategy_stats"]["ATR_COMPRESSION_BREAKOUT"].update({"suspended": False, "meta_weight": 0.9, "trades_seen": 0})
+    state_file.write_text(json.dumps(stale_payload), encoding="utf-8")
+    reloaded = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=state_file)
+    assert reloaded.is_suspended("ATR_COMPRESSION_BREAKOUT")[0] is True
+    assert reloaded.get_strategy_weight("ATR_COMPRESSION_BREAKOUT") == 0.0
 
     orb_stats = state.strategy_stats["ORB"]
     assert orb_stats["suspended"] is True

@@ -201,6 +201,11 @@ class AdaptiveStrategyMetaLearner:
                 for k, v in (raw.get("strategy_stats") or {}).items():
                     if k in base.strategy_stats and isinstance(v, dict):
                         base.strategy_stats[k].update(v)
+                        mod = self.registry.get(k)
+                        if mod and (not mod.enabled_by_default) and int(base.strategy_stats[k].get("trades_seen", 0) or 0) == 0:
+                            base.strategy_stats[k]["suspended"] = True
+                            base.strategy_stats[k]["meta_weight"] = 0.0
+                            base.strategy_stats[k]["suspension_reason"] = mod.default_suspension_reason
                 for k, v in (raw.get("adapted_params") or {}).items():
                     base.adapted_params[k] = float(v)
                 base.last_synced_at = raw.get("last_synced_at")
