@@ -172,6 +172,9 @@ def run_backtest(
         elif strat_type in {"MULTI", "MULTI_STRATEGY", "PORTFOLIO", "ARBITRATED"}:
             from strategy.arbitrator import evaluate_arbitrated_portfolio
             strategy_eval_fn = evaluate_arbitrated_portfolio
+        elif strat_type in {"ADAPTIVE", "META", "META_ADAPTIVE"}:
+            from services.adaptive_meta_engine import evaluate_adaptive_portfolio
+            strategy_eval_fn = evaluate_adaptive_portfolio
         else:
             strategy_eval_fn = evaluate_orb
     else:

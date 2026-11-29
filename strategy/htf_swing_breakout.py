@@ -41,7 +41,13 @@ def _resample_completed_htf(df_5m: pd.DataFrame, rule: str, expected_bars: int) 
     return agg.drop(columns=["_ts"]).sort_index()
 
 
-def evaluate_htf_swing_breakout(frame: pd.DataFrame, cfg: ORBSettings = settings, allow_short: bool = False) -> Signal:
+def evaluate_htf_swing_breakout(
+    frame: pd.DataFrame,
+    cfg: ORBSettings = settings,
+    allow_short: bool = False,
+    min_adx_1h: float = 20.0,
+    min_vol_ratio: float = 1.0,
+) -> Signal:
     """Evaluate 1h trend + 15m 32-bar Donchian breakout on strictly completed candles.
 
     Empirical 6.5-month 5m validation (54,291 bars) showed LONG breakouts achieve PF=1.46
@@ -154,7 +160,7 @@ def evaluate_htf_swing_breakout(frame: pd.DataFrame, cfg: ORBSettings = settings
         return _no_trade("NO TRADE: 1h EMA20 is not rising vs EMA20[-4].", "HTF_1H_EMA_NOT_RISING")
     checklist["htf_1h_ema_slope"] = True
 
-    min_adx_1h = 20.0
+    min_adx_1h = float(min_adx_1h)
     if adx_1h < min_adx_1h:
         return _no_trade(f"NO TRADE: 1h ADX ({adx_1h:.1f}) below {min_adx_1h:.1f}.", "HTF_ADX_WEAK")
     checklist["adx_1h_ok"] = True
@@ -222,7 +228,7 @@ def evaluate_htf_swing_breakout(frame: pd.DataFrame, cfg: ORBSettings = settings
         )
     checklist["anti_chase_ok"] = True
 
-    min_vol_ratio = 1.0
+    min_vol_ratio = float(min_vol_ratio)
     vol_ratio = cv / max(cvavg, 1e-6)
     if vol_ratio < min_vol_ratio:
         return _no_trade(f"NO TRADE: 15m breakout volume ({vol_ratio:.2f}x) below {min_vol_ratio:.1f}x avg.", "VOLUME_BELOW_THRESHOLD")

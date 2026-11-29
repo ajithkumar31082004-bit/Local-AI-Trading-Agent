@@ -1,0 +1,220 @@
+"""Tests for modular dynamic strategy selection, Bayesian meta-learning, and self-retraining."""
+from datetime import datetime, timedelta, timezone
+import sys
+from types import SimpleNamespace
+import pandas as pd
+import pytest
+
+from config.orb_settings import ORBSettings
+from journal.trade_analysis import TradeAnalysisJournal
+from regime.market_regime import MarketRegime, RegimeDetectionResult
+from services.adaptive_meta_engine import (
+    AdaptiveStrategyMetaLearner,
+    DEFAULT_STRATEGY_REGISTRY,
+    select_adaptive_signal,
+)
+from strategy.orb_ema_volume import Signal
+from tests.fixtures.synthetic_market_data import create_synthetic_bearish_continuation_df
+
+
+def _closed_trade(strategy_name: str, realized_r: float, idx: int) -> dict:
+    t0 = datetime(2026, 11, 1, tzinfo=timezone.utc) + timedelta(hours=idx)
+    return {
+        "id": idx,
+        "status": "CLOSED",
+        "strategy_name": strategy_name,
+        "realized_r": realized_r,
+        "net_pnl_usd": realized_r * 0.05,
+        "risk_usd": 0.05,
+        "entry_timestamp": t0.isoformat(),
+        "exit_timestamp": (t0 + timedelta(minutes=30)).isoformat(),
+    }
+
+
+def test_meta_learner_suspends_losing_strategy_and_boosts_winner(tmp_path):
+    cfg = ORBSettings(state_path=tmp_path / "risk.json", journal_path=tmp_path / "j.sqlite3")
+    state_file = tmp_path / "adaptive_meta_state.json"
+    learner = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=state_file)
+
+    trades = []
+    # 6 losing BB_RSI trades -> must auto-suspend
+    for i in range(6):
+        trades.append(_closed_trade("BB_RSI_MEAN_REVERSION", -1.0, i))
+    # 5 profitable HTF_SWING_BREAKOUT trades -> boosted weight <= 1.5
+    for i in range(6, 11):
+        trades.append(_closed_trade("HTF_SWING_BREAKOUT", 2.0 if i % 2 == 0 else -0.5, i))
+
+    state = learner.update_from_trades(trades, save=True)
+    assert state_file.exists()
+
+    bb_stats = state.strategy_stats["BB_RSI_MEAN_REVERSION"]
+    assert bb_stats["suspended"] is True
+    assert bb_stats["meta_weight"] == 0.0
+    assert learner.is_suspended("BB_RSI_MEAN_REVERSION")[0] is True
+
+    htf_stats = state.strategy_stats["HTF_SWING_BREAKOUT"]
+    assert htf_stats["suspended"] is False
+    assert htf_stats["meta_weight"] > DEFAULT_STRATEGY_REGISTRY["HTF_SWING_BREAKOUT"].default_prior_weight
+    assert htf_stats["meta_weight"] <= 1.50
+
+
+def test_meta_learner_drawdown_raises_quality_floor_and_syncs_journal(tmp_path):
+    db = tmp_path / "j.sqlite3"
+    tj = TradeAnalysisJournal(path=db)
+    for i in range(3):
+        cid = f"LOSS_{i}"
+        tj.record_trade_entry(
+            client_order_id=cid,
+            symbol="XAUTUSD",
+            direction="LONG",
+            strategy_name="TREND_FOLLOWING",
+            entry_price=3600.0,
+            stop_loss=3590.0,
+            take_profit=3625.0,
+            risk_usd=0.05,
+        )
+        tj.record_trade_exit(
+            client_order_id=cid,
+            exit_price=3590.0,
+            exit_reason="STOP_LOSS",
+            gross_pnl_usd=-0.05,
+            fees_usd=0.0,
+            net_pnl_usd=-0.05,
+        )
+
+    cfg = ORBSettings(state_path=tmp_path / "risk.json", journal_path=db, min_signal_quality_score=0.65)
+    learner = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=tmp_path / "meta.json")
+    state = learner.sync_from_journal(journal=tj)
+
+    assert state.strategy_stats["TREND_FOLLOWING"]["trades_seen"] == 3
+    # 3 consecutive -1R losses (-3R <= -2R) must tighten dynamic quality floor
+    assert state.adapted_params["min_signal_quality_score"] == pytest.approx(0.73, abs=1e-6)
+
+
+def test_select_adaptive_signal_respects_regime_suspension_and_conflicts(tmp_path, monkeypatch):
+    cfg = ORBSettings(state_path=tmp_path / "risk.json", min_signal_quality_score=0.60)
+    learner = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=tmp_path / "meta.json")
+
+    # Suspend BB_RSI_MEAN_REVERSION via negative history, keep HTF & TREND active
+    learner.update_from_trades([_closed_trade("TREND_FOLLOWING", 1.5, i) for i in range(4)])
+
+    df = create_synthetic_bearish_continuation_df(continuation_vol=180000.0)
+    res = select_adaptive_signal(df, cfg=cfg, meta_learner=learner)
+
+    assert res.regime_result.regime == MarketRegime.TRENDING_BEARISH
+    assert res.decision == "ADAPTIVE_TRADE_SELECTED"
+    assert res.winning_signal.direction == "SHORT"
+    assert "meta_weight" in (res.winning_signal.checklist_reasons or {})
+    assert "meta_regime" in (res.winning_signal.checklist_reasons or {})
+
+    # Now mock conflicting LONG + SHORT under VOLATILE_BREAKOUT -> must reject safely
+    monkeypatch.setattr(
+        "services.adaptive_meta_engine.detect_market_regime",
+        lambda f, c: RegimeDetectionResult(
+            regime=MarketRegime.VOLATILE_BREAKOUT,
+            confidence=0.90,
+            allowed_strategies=["ORB", "ATR_COMPRESSION_BREAKOUT", "HTF_SWING_BREAKOUT"],
+            disallowed_strategies=[],
+            rationale="Mock volatile breakout",
+            metrics={},
+        ),
+    )
+    fake_registry = {
+        "ORB": DEFAULT_STRATEGY_REGISTRY["ORB"].__class__(
+            name="ORB",
+            evaluator=lambda f, c: Signal("LONG", 3650.0, 3640.0, 3675.0, 2.5, "Long ORB", {}, strategy_name="ORB", quality_score=0.85),
+            allowed_regimes=(MarketRegime.VOLATILE_BREAKOUT,),
+        ),
+        "ATR_COMPRESSION_BREAKOUT": DEFAULT_STRATEGY_REGISTRY["ATR_COMPRESSION_BREAKOUT"].__class__(
+            name="ATR_COMPRESSION_BREAKOUT",
+            evaluator=lambda f, c: Signal("SHORT", 3650.0, 3660.0, 3625.0, 2.5, "Short ATR", {}, strategy_name="ATR_COMPRESSION_BREAKOUT", quality_score=0.85),
+            allowed_regimes=(MarketRegime.VOLATILE_BREAKOUT,),
+        ),
+    }
+    conflict_learner = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=tmp_path / "c.json", registry=fake_registry)
+    conflict_res = select_adaptive_signal(df, cfg=cfg, meta_learner=conflict_learner)
+    assert conflict_res.decision == "CONFLICT_REJECTED"
+    assert conflict_res.winning_signal.direction == "NO TRADE"
+    assert conflict_res.winning_signal.diagnostic_code == "CONFLICTING_SIGNALS"
+
+
+def test_self_retrain_enforces_bounds_and_oos_hysteresis(tmp_path, monkeypatch):
+    cfg = ORBSettings(state_path=tmp_path / "risk.json", max_trades_per_day=2)
+    learner = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=tmp_path / "meta.json")
+
+    # Insufficient bars skips cleanly
+    short_df = create_synthetic_bearish_continuation_df()[:100]
+    skip_rep = learner.self_retrain(short_df)
+    assert skip_rep["status"] == "SKIPPED_INSUFFICIENT_DATA"
+    assert skip_rep["promoted"] is False
+
+    # Build 1000-bar frame and mock run_backtest to verify bounded clamping & promotion hysteresis
+    idx = pd.date_range("2026-10-01 00:00", periods=1000, freq="5min", tz="UTC")
+    long_df = pd.DataFrame(
+        {"Open": 3600.0, "High": 3605.0, "Low": 3595.0, "Close": 3601.0, "Volume": 1000.0},
+        index=idx,
+    )
+    split_ts = long_df.index[int(len(long_df) * 0.60)]
+    seen_adx = []
+
+    def fake_run_backtest(candles, initial_equity=10000.0, cfg=None, chart_output_path=None, strategy_fn=None):
+        # Probe strategy_fn? Wait: inspect candidate by calling dummy or checking sequence
+        # Even simpler: return deterministic metrics keyed by call count / train vs val
+        probe_sig = strategy_fn(candles.iloc[:2], cfg)
+        assert probe_sig.direction == "NO TRADE"
+        is_val = candles.index[-1] >= split_ts and len(candles) < 1000
+        # Track invocation index (2 calls per candidate: train then val)
+        seen_adx.append(len(seen_adx))
+        cand_idx = (len(seen_adx) - 1) // 2
+        if cand_idx == 0:
+            # Current baseline params: PF 1.30, Exp 0.15
+            return SimpleNamespace(
+                trades=5,
+                profit_factor=1.30,
+                average_r=0.15,
+                trade_log=[
+                    {"entry_time": str(split_ts + timedelta(minutes=30)), "pnl_cash": 10.0, "r": 0.25},
+                    {"entry_time": str(split_ts + timedelta(minutes=60)), "pnl_cash": -5.0, "r": -0.05},
+                    {"entry_time": str(split_ts + timedelta(minutes=90)), "pnl_cash": 5.0, "r": 0.25},
+                ],
+            )
+        # Candidate 1 (clamped bounds): clearly better IS and OOS -> should promote
+        return SimpleNamespace(
+            trades=6,
+            profit_factor=1.80,
+            average_r=0.45,
+            trade_log=[
+                {"entry_time": str(split_ts + timedelta(minutes=30)), "pnl_cash": 15.0, "r": 0.6},
+                {"entry_time": str(split_ts + timedelta(minutes=60)), "pnl_cash": -4.0, "r": -0.1},
+                {"entry_time": str(split_ts + timedelta(minutes=90)), "pnl_cash": 12.0, "r": 0.7},
+            ],
+        )
+
+    monkeypatch.setattr("backtest.orb_backtest.run_backtest", fake_run_backtest)
+    rep = learner.self_retrain(
+        long_df,
+        candidates=[
+            {"min_adx_1h": 20.0, "min_vol_ratio": 1.0},
+            {"min_adx_1h": 5.0, "min_vol_ratio": 9.9},  # extreme out-of-bounds -> must clamp to [18.0, 1.4]!
+        ],
+    )
+    assert rep["promoted"] is True
+    assert rep["status"] == "PROMOTED"
+    assert rep["active_params"]["min_adx_1h"] == 18.0
+    assert rep["active_params"]["min_vol_ratio"] == 1.4
+    assert len(learner.state.retraining_history) == 1
+
+
+def test_cli_meta_retrain_smoke(tmp_path, monkeypatch, capsys):
+    csv_path = tmp_path / "sample.csv"
+    df = create_synthetic_bearish_continuation_df()[:120]
+    df.to_csv(csv_path, index_label="timestamp")
+
+    import cli
+    monkeypatch.setenv("ORB_JOURNAL_PATH", str(tmp_path / "j.sqlite3"))
+    monkeypatch.setenv("ADAPTIVE_META_STATE_PATH", str(tmp_path / "meta.json"))
+    monkeypatch.setattr(sys, "argv", ["cli.py", "meta-retrain", "--csv", str(csv_path)])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "ADAPTIVE META-LEARNER & SELF-RETRAINING REPORT" in out
+    assert "HTF_SWING_BREAKOUT" in out

@@ -396,6 +396,13 @@ def reconcile_live_trades(
             account_equity_exit=float(acc_state.equity) if acc_state.equity is not None else None,
         )
         if closed:
+            try:
+                from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner
+                AdaptiveStrategyMetaLearner(
+                    state_path=journal.path.parent / "adaptive_meta_state.json",
+                ).sync_from_journal(journal=journal)
+            except Exception:
+                pass
             summary = journal.summarize_performance(limit=200)
             subj, body = format_trade_close_email(closed, summary=summary)
             send_email_alert(subj, body)

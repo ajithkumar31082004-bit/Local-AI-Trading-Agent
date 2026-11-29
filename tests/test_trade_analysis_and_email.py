@@ -100,6 +100,7 @@ def test_send_email_alert_starttls_and_ssl_and_secret_scrubbing(monkeypatch, cap
     monkeypatch.setenv("SMTP_USE_SSL", "false")
     monkeypatch.setenv("SMTP_USERNAME", "sender@gmail.com")
     monkeypatch.setenv("SMTP_PASSWORD", "super_secret_app_pw")
+    monkeypatch.delenv("ALERT_EMAIL_FROM", raising=False)
     monkeypatch.setenv("ALERT_EMAIL_TO", "a@gmail.com, b@gmail.com")
 
     import smtplib

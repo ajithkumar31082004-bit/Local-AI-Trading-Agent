@@ -58,6 +58,15 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
     elif chosen_strat in ("HTF_SWING_BREAKOUT", "HTF_BREAKOUT"):
         from strategy.htf_swing_breakout import evaluate_htf_swing_breakout
         sig = evaluate_htf_swing_breakout(frame, settings)
+    elif chosen_strat in ("ADAPTIVE", "META", "META_ADAPTIVE"):
+        from services.adaptive_meta_engine import select_adaptive_signal
+        arb_res = select_adaptive_signal(frame, settings)
+        sig = arb_res.winning_signal
+        print(f"\n[ADAPTIVE REGIME DETECTED]: {arb_res.regime_result.regime.value} (Confidence: {arb_res.regime_result.confidence*100:.0f}%)")
+        print(f"  Rationale: {arb_res.regime_result.rationale}")
+        print(f"  Eligible Strategies: {[s.strategy_name for s in arb_res.eligible_signals]}")
+        if arb_res.rejected_strategies:
+            print(f"  Rejected Strategies: {arb_res.rejected_strategies}")
     elif chosen_strat in ("MULTI", "MULTI_STRATEGY", "PORTFOLIO", "ARBITRATED"):
         from strategy.arbitrator import arbitrate_strategies
         arb_res = arbitrate_strategies(frame, settings)
@@ -226,7 +235,7 @@ def main():
     live.add_argument("--candles", type=int, default=500, help="Number of lookback candles to fetch")
     live.add_argument("--symbol", default=settings.symbol, help="Exchange product symbol")
     live.add_argument("--equity", type=float, default=10000.0, help="Paper account equity in USD")
-    live.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT"], help="Strategy model to evaluate")
+    live.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT"], help="Strategy model to evaluate")
 
     # 2. Continuous watch mode
     watch = sub.add_parser("watch", help="Poll completed 5m candles and alert on each new completed bar")
@@ -234,7 +243,8 @@ def main():
     watch.add_argument("--symbol", default=settings.symbol)
     watch.add_argument("--equity", type=float, default=10000.0)
     watch.add_argument("--poll-seconds", type=int, default=60, help="Polling interval in seconds (minimum 10s)")
-    watch.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT"], help="Strategy model to watch")
+    watch.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT"], help="Strategy model to watch")
+    watch.add_argument("--auto-retrain-hours", type=float, default=24.0, help="Self-retrain cadence in hours when watching ADAPTIVE/META (0 disables)")
 
     # 2b. Real-time WebSocket Paper Trading Mode
     paper_cmd = sub.add_parser("paper-live", help="Start continuous real-time PAPER trading with live Delta Exchange WebSocket feed")
@@ -252,7 +262,7 @@ def main():
     bt = sub.add_parser("backtest", help="Replay a CSV of historical 5m candles with cost and risk rules")
     bt.add_argument("path", help="Path to local OHLCV CSV")
     bt.add_argument("--equity", type=float, default=10000.0)
-    bt.add_argument("--strategy", default=getattr(settings, "strategy_type", "ORB"), choices=["ORB", "TREND", "TREND_FOLLOWING", "HTF_SWING_BREAKOUT"], help="Strategy model to backtest")
+    bt.add_argument("--strategy", default=getattr(settings, "strategy_type", "ORB"), choices=["ORB", "TREND", "TREND_FOLLOWING", "HTF_SWING_BREAKOUT", "ADAPTIVE", "PORTFOLIO"], help="Strategy model to backtest")
     bt.add_argument("--chart", default="data/orb_equity_curve.html", help="Path to save Plotly equity curve HTML")
 
     # 5. Record result
@@ -271,6 +281,11 @@ def main():
     an_cmd.add_argument("--csv", default=None, help="Optional CSV path to export trade_analysis records")
 
     sub.add_parser("test-email", help="Send a test email using configured SMTP_* / ALERT_EMAIL_* environment variables")
+
+    mr_cmd = sub.add_parser("meta-retrain", help="Sync meta-learner with trade logs and run bounded walk-forward self-retraining")
+    mr_cmd.add_argument("--symbol", default=settings.symbol, help="Target symbol")
+    mr_cmd.add_argument("--candles", type=int, default=1200, help="Historical 5m candles to evaluate if --csv omitted")
+    mr_cmd.add_argument("--csv", default=None, help="Optional CSV path for offline walk-forward retraining")
 
     # 7. Account verification (read-only)
     acc_cmd = sub.add_parser("account", help="Inspect verified real Delta Exchange equity and margin (read-only)")
@@ -338,7 +353,7 @@ def main():
         print("=" * 70)
 
     if args.command == "once":
-        fetch_candles = max(args.candles, 800) if args.strategy.upper() in ("HTF_SWING_BREAKOUT", "HTF_BREAKOUT") else args.candles
+        fetch_candles = max(args.candles, 800) if args.strategy.upper() in ("HTF_SWING_BREAKOUT", "HTF_BREAKOUT", "ADAPTIVE", "META") else args.candles
         try:
             frame = fetch_5m_candles(args.symbol, fetch_candles)
         except DeltaCandleError as exc:
@@ -348,10 +363,13 @@ def main():
     elif args.command == "watch":
         if args.poll_seconds < 10:
             raise SystemExit("--poll-seconds must be at least 10 to avoid excessive API requests.")
-        watch_candles = max(args.candles, 800) if args.strategy.upper() in ("HTF_SWING_BREAKOUT", "HTF_BREAKOUT") else args.candles
+        is_adaptive_mode = args.strategy.upper() in ("ADAPTIVE", "META")
+        min_watch_bars = 1200 if is_adaptive_mode else (800 if args.strategy.upper() in ("HTF_SWING_BREAKOUT", "HTF_BREAKOUT") else args.candles)
+        watch_candles = max(args.candles, min_watch_bars)
         print(f"Starting continuous alert polling for {args.symbol} [Strategy: {args.strategy}] (interval: {args.poll_seconds}s). Press Ctrl+C to stop.\n{get_mode_banner(settings.mode, settings.kill_switch_active)}")
         last_timestamp = None
         last_direction = None
+        last_retrain_epoch = 0.0
         executor = DeltaLiveExecutor() if settings.mode == "LIVE" else None
         try:
             while True:
@@ -418,6 +436,19 @@ def main():
                                 f"({ct.get('realized_r', 0.0):+.2f}R) via {ct.get('exit_reason')}\n"
                                 f"  Review: {ct.get('post_trade_review')}"
                             )
+
+                    retrain_hours = float(getattr(args, "auto_retrain_hours", 0.0) or 0.0)
+                    if is_adaptive_mode and retrain_hours > 0 and not frame.empty and (time.time() - last_retrain_epoch) >= retrain_hours * 3600.0:
+                        try:
+                            from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner
+                            learner = AdaptiveStrategyMetaLearner(cfg=settings)
+                            learner.sync_from_journal()
+                            retrain_rep = learner.self_retrain(frame)
+                            last_retrain_epoch = time.time()
+                            print(f"\n[{now_dt.strftime('%H:%M:%S')}] [META SELF-RETRAIN] status={retrain_rep.get('status')} active_params={retrain_rep.get('active_params')}")
+                        except Exception as mr_exc:
+                            print(f"\n[{now_dt.strftime('%H:%M:%S')}] [META SELF-RETRAIN] skipped: {mr_exc}")
+                            last_retrain_epoch = time.time()
 
                 except DeltaCandleError as exc:
                     print(f"\n[{now_dt.strftime('%H:%M:%S')}] Market data temporarily unavailable: {exc}")
@@ -547,6 +578,23 @@ def main():
             print("[OK] Test email sent successfully!")
         else:
             print("[!] Email not sent. Check ALERT_EMAIL_ENABLED, SMTP_USERNAME, SMTP_PASSWORD, and ALERT_EMAIL_TO in .env.")
+
+    elif args.command == "meta-retrain":
+        from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner
+        learner = AdaptiveStrategyMetaLearner(cfg=settings)
+        state = learner.sync_from_journal()
+        if getattr(args, "csv", None):
+            retrain_df = load_candles_csv(args.csv, settings.timezone)
+        else:
+            try:
+                retrain_df = fetch_5m_candles(args.symbol, max(args.candles, 1000))
+            except DeltaCandleError as exc:
+                raise SystemExit(f"Market Data Error: {exc}")
+        report = learner.self_retrain(retrain_df)
+        print("\n" + "=" * 70)
+        print("ADAPTIVE META-LEARNER & SELF-RETRAINING REPORT")
+        print("=" * 70)
+        print(json.dumps({"retrain_report": report, "strategy_stats": state.strategy_stats}, indent=2))
 
     elif args.command == "backtest":
         frame = load_candles_csv(args.path, settings.timezone)

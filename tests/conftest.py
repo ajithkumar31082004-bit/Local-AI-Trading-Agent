@@ -47,6 +47,11 @@ def isolate_test_governance_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("ORB_MAX_TRADES_PER_DAY", "1")
     monkeypatch.setenv("MAX_TRADES_PER_DAY", "1")
     monkeypatch.setenv("ALERT_EMAIL_ENABLED", "false")
+    monkeypatch.delenv("ALERT_EMAIL_FROM", raising=False)
+    monkeypatch.delenv("ALERT_EMAIL_TO", raising=False)
+    monkeypatch.delenv("SMTP_USERNAME", raising=False)
+    monkeypatch.delenv("SMTP_PASSWORD", raising=False)
+    monkeypatch.setenv("ADAPTIVE_META_STATE_PATH", str(tmp_path / "adaptive_meta_state.json"))
 
     # Isolate dry_run_runner from local uncommitted .env file
     dummy_env_dir = tmp_path / "dummy_root"
