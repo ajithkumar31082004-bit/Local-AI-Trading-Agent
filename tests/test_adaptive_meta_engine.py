@@ -31,15 +31,21 @@ def _closed_trade(strategy_name: str, realized_r: float, idx: int) -> dict:
     }
 
 
-def test_meta_learner_suspends_losing_strategy_and_boosts_winner(tmp_path):
+def test_meta_learner_disables_negative_edge_defaults_and_suspends_losers(tmp_path):
     cfg = ORBSettings(state_path=tmp_path / "risk.json", journal_path=tmp_path / "j.sqlite3")
     state_file = tmp_path / "adaptive_meta_state.json"
     learner = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=state_file)
 
+    # Negative-edge historical strategies must start suspended out of the box (0 trades needed)
+    assert learner.is_suspended("BB_RSI_MEAN_REVERSION")[0] is True
+    assert learner.get_strategy_weight("BB_RSI_MEAN_REVERSION") == 0.0
+    assert learner.is_suspended("LIQUIDITY_SWEEP")[0] is True
+    assert learner.get_strategy_weight("LIQUIDITY_SWEEP") == 0.0
+
     trades = []
-    # 6 losing BB_RSI trades -> must auto-suspend
+    # 6 losing ORB trades -> must auto-suspend an initially-enabled strategy
     for i in range(6):
-        trades.append(_closed_trade("BB_RSI_MEAN_REVERSION", -1.0, i))
+        trades.append(_closed_trade("ORB", -1.0, i))
     # 5 profitable HTF_SWING_BREAKOUT trades -> boosted weight <= 1.5
     for i in range(6, 11):
         trades.append(_closed_trade("HTF_SWING_BREAKOUT", 2.0 if i % 2 == 0 else -0.5, i))
@@ -47,10 +53,14 @@ def test_meta_learner_suspends_losing_strategy_and_boosts_winner(tmp_path):
     state = learner.update_from_trades(trades, save=True)
     assert state_file.exists()
 
-    bb_stats = state.strategy_stats["BB_RSI_MEAN_REVERSION"]
-    assert bb_stats["suspended"] is True
-    assert bb_stats["meta_weight"] == 0.0
-    assert learner.is_suspended("BB_RSI_MEAN_REVERSION")[0] is True
+    # Negative-edge defaults remain suspended when trades_seen == 0
+    assert state.strategy_stats["BB_RSI_MEAN_REVERSION"]["suspended"] is True
+    assert state.strategy_stats["LIQUIDITY_SWEEP"]["suspended"] is True
+
+    orb_stats = state.strategy_stats["ORB"]
+    assert orb_stats["suspended"] is True
+    assert orb_stats["meta_weight"] == 0.0
+    assert learner.is_suspended("ORB")[0] is True
 
     htf_stats = state.strategy_stats["HTF_SWING_BREAKOUT"]
     assert htf_stats["suspended"] is False

@@ -42,6 +42,8 @@ class StrategyModule:
     evaluator: Callable[..., Signal]
     allowed_regimes: Tuple[MarketRegime, ...]
     default_prior_weight: float = 1.0
+    enabled_by_default: bool = True
+    default_suspension_reason: str = ""
     tunable_bounds: Dict[str, Tuple[float, float]] = field(default_factory=dict)
 
 
@@ -81,13 +83,17 @@ DEFAULT_STRATEGY_REGISTRY: Dict[str, StrategyModule] = {
         name="BB_RSI_MEAN_REVERSION",
         evaluator=evaluate_bb_rsi,
         allowed_regimes=(MarketRegime.RANGING,),
-        default_prior_weight=0.75,
+        default_prior_weight=0.0,
+        enabled_by_default=False,
+        default_suspension_reason="Disabled by default: negative historical expectancy (PF 0.39) pending positive walk-forward validation.",
     ),
     "LIQUIDITY_SWEEP": StrategyModule(
         name="LIQUIDITY_SWEEP",
         evaluator=evaluate_liquidity_sweep,
         allowed_regimes=(MarketRegime.RANGING,),
-        default_prior_weight=0.8,
+        default_prior_weight=0.0,
+        enabled_by_default=False,
+        default_suspension_reason="Disabled by default: negative historical expectancy (PF 0.69) pending positive walk-forward validation.",
     ),
 }
 
@@ -167,7 +173,9 @@ class AdaptiveStrategyMetaLearner:
             name: asdict(
                 StrategyPerformanceStats(
                     strategy_name=name,
-                    meta_weight=mod.default_prior_weight,
+                    meta_weight=mod.default_prior_weight if mod.enabled_by_default else 0.0,
+                    suspended=not mod.enabled_by_default,
+                    suspension_reason=mod.default_suspension_reason if not mod.enabled_by_default else "",
                 )
             )
             for name, mod in self.registry.items()
@@ -251,7 +259,9 @@ class AdaptiveStrategyMetaLearner:
                 self.state.strategy_stats[name] = asdict(
                     StrategyPerformanceStats(
                         strategy_name=name,
-                        meta_weight=mod.default_prior_weight,
+                        meta_weight=mod.default_prior_weight if mod.enabled_by_default else 0.0,
+                        suspended=not mod.enabled_by_default,
+                        suspension_reason=mod.default_suspension_reason if not mod.enabled_by_default else "",
                         last_updated_at=now_iso,
                     )
                 )
