@@ -96,8 +96,17 @@ class TradeAnalysisJournal:
         env_path = os.getenv("ORB_JOURNAL_PATH", "").strip()
         resolved = Path(path) if path is not None else (Path(env_path) if env_path else Path(settings.journal_path))
         self.path = resolved
+        self.trade_log_path = self.path.parent / "trade_history.jsonl"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+
+    def _append_trade_jsonl(self, event: str, payload: Dict[str, Any]) -> None:
+        try:
+            line = {"logged_at": _utcnow_iso(), "event": event, **payload}
+            with open(self.trade_log_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(line, default=str) + "\n")
+        except Exception:
+            pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)
@@ -224,7 +233,31 @@ class TradeAnalysisJournal:
                 ),
             )
             conn.commit()
-            return int(cur.lastrowid or 0)
+            row_id = int(cur.lastrowid or 0)
+        self._append_trade_jsonl(
+            "TRADE_ENTRY",
+            {
+                "client_order_id": client_order_id,
+                "exchange_order_id": exchange_order_id,
+                "symbol": symbol,
+                "mode": mode,
+                "strategy_name": strategy_name,
+                "direction": direction,
+                "entry_price": entry_price,
+                "stop_loss": stop_loss,
+                "take_profit": take_profit,
+                "expected_r": expected_r,
+                "lots": lots,
+                "risk_usd": risk_usd,
+                "account_equity_entry": account_equity_entry,
+                "quality_score": quality_score,
+                "diagnostic_code": diagnostic_code,
+                "signal_reason": signal_reason,
+                "checklist": checklist or {},
+                "indicator_snapshot": indicator_snapshot or {},
+            },
+        )
+        return row_id
 
     def mark_order_cancelled(self, client_order_id: str, reason: str = "EXPIRED_UNFILLED") -> bool:
         """Mark an unfilled open entry as CANCELLED so it is not reconciled as an active trade."""
@@ -244,7 +277,10 @@ class TradeAnalysisJournal:
                 (now, reason, f"Entry order cancelled before fill ({reason}).", now, client_order_id),
             )
             conn.commit()
-            return cur.rowcount > 0
+            changed = cur.rowcount > 0
+        if changed:
+            self._append_trade_jsonl("TRADE_CANCELLED", {"client_order_id": client_order_id, "reason": reason})
+        return changed
 
     def update_entry_fill(
         self,
@@ -267,7 +303,17 @@ class TradeAnalysisJournal:
                 (_safe_float(actual_entry_price), exchange_order_id, now, client_order_id),
             )
             conn.commit()
-            return cur.rowcount > 0
+            changed = cur.rowcount > 0
+        if changed:
+            self._append_trade_jsonl(
+                "TRADE_FILL_UPDATED",
+                {
+                    "client_order_id": client_order_id,
+                    "actual_entry_price": actual_entry_price,
+                    "exchange_order_id": exchange_order_id,
+                },
+            )
+        return changed
 
     def record_trade_exit(
         self,
@@ -376,7 +422,10 @@ class TradeAnalysisJournal:
                 "SELECT * FROM trade_analysis WHERE client_order_id = ?",
                 (client_order_id,),
             ).fetchone()
-            return self._hydrate_row(dict(updated_row)) if updated_row else None
+            hydrated = self._hydrate_row(dict(updated_row)) if updated_row else None
+        if hydrated:
+            self._append_trade_jsonl("TRADE_CLOSED", hydrated)
+        return hydrated
 
     @staticmethod
     def _hydrate_row(row: Dict[str, Any]) -> Dict[str, Any]:

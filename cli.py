@@ -40,6 +40,7 @@ def get_mode_banner(mode: str, kill_switch: bool = False) -> str:
 
 def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: bool = False, strategy: Optional[str] = None):
     chosen_strat = (strategy or getattr(settings, "strategy_type", "ORB")).upper()
+    adaptive_context = None
     if chosen_strat in ("TREND", "TREND_FOLLOWING"):
         from strategy.trend_following import evaluate_trend_following
         sig = evaluate_trend_following(frame, settings)
@@ -62,6 +63,15 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
         from services.adaptive_meta_engine import select_adaptive_signal
         arb_res = select_adaptive_signal(frame, settings)
         sig = arb_res.winning_signal
+        adaptive_context = {
+            "regime": arb_res.regime_result.regime.value,
+            "confidence": arb_res.regime_result.confidence,
+            "decision": arb_res.decision,
+            "rationale": arb_res.regime_result.rationale,
+            "metrics": arb_res.regime_result.metrics,
+            "eligible_strategies": [s.strategy_name for s in arb_res.eligible_signals],
+            "rejected_strategies": arb_res.rejected_strategies,
+        }
         print(f"\n[ADAPTIVE REGIME DETECTED]: {arb_res.regime_result.regime.value} (Confidence: {arb_res.regime_result.confidence*100:.0f}%)")
         print(f"  Rationale: {arb_res.regime_result.rationale}")
         print(f"  Eligible Strategies: {[s.strategy_name for s in arb_res.eligible_signals]}")
@@ -71,6 +81,15 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
         from strategy.arbitrator import arbitrate_strategies
         arb_res = arbitrate_strategies(frame, settings)
         sig = arb_res.winning_signal
+        adaptive_context = {
+            "regime": arb_res.regime_result.regime.value,
+            "confidence": arb_res.regime_result.confidence,
+            "decision": arb_res.decision,
+            "rationale": arb_res.regime_result.rationale,
+            "metrics": arb_res.regime_result.metrics,
+            "eligible_strategies": [s.strategy_name for s in arb_res.eligible_signals],
+            "rejected_strategies": arb_res.rejected_strategies,
+        }
         print(f"\n[MARKET REGIME DETECTED]: {arb_res.regime_result.regime.value} (Confidence: {arb_res.regime_result.confidence*100:.0f}%)")
         print(f"  Rationale: {arb_res.regime_result.rationale}")
         print(f"  Eligible Strategies: {[s.strategy_name for s in arb_res.eligible_signals]}")
@@ -114,6 +133,8 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                     strategy_name=chosen_strat,
                     account_equity=effective_equity,
                 )
+                if adaptive_context is not None:
+                    trade_context["adaptive_context"] = adaptive_context
                 if settings.mode == "LIVE":
                     executor = DeltaLiveExecutor()
                     exec_res = executor.execute_trade(
@@ -218,6 +239,7 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
         extra={
             "risk": risk_result.to_dict() if risk_result else None,
             "trade_context": trade_ctx_extra,
+            "adaptive_context": adaptive_context,
         },
     )
 
@@ -542,11 +564,16 @@ def main():
 
     elif args.command == "analyze-trades":
         tj = TradeAnalysisJournal()
+        oj = ORBJournal()
         summary = tj.summarize_performance(limit=args.limit)
+        diag_summary = oj.recent_diagnostics_summary(limit=args.limit)
         print("\n" + "=" * 70)
         print("POST-TRADE ANALYSIS & IMPROVEMENT REPORT")
         print("=" * 70)
         print(json.dumps(summary, indent=2))
+        print("\nRECENT EVALUATION & REGIME LOG SUMMARY:")
+        print(json.dumps(diag_summary, indent=2))
+        print(f"\nTrade History JSONL: {tj.trade_log_path}")
         trades = tj.recent_trades(limit=min(args.limit, 20))
         if trades:
             print("\nRECENT TRADES:")

@@ -54,8 +54,11 @@ def send_telegram_alert(
 class ORBJournal:
     """Persistent SQLite journal recording strategy decisions, checklists, and outcomes."""
 
-    def __init__(self, path: Path = settings.journal_path):
-        self.path = Path(path)
+    def __init__(self, path: Optional[Path] = None):
+        env_path = os.getenv("ORB_JOURNAL_PATH", "").strip()
+        resolved = Path(path) if path is not None else (Path(env_path) if env_path else Path(settings.journal_path))
+        self.path = resolved
+        self.decision_log_path = self.path.parent / "decision_history.jsonl"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
@@ -144,6 +147,31 @@ class ORBJournal:
                 ),
             )
 
+        # Append structured JSONL audit log for human/offline analysis
+        try:
+            extra_dict = extra or {}
+            record_line = {
+                "logged_at": datetime.now(timezone.utc).isoformat(),
+                "event_type": event_type,
+                "symbol": symbol,
+                "strategy_name": payload.get("strategy_name"),
+                "direction": direction,
+                "diagnostic_code": payload.get("diagnostic_code"),
+                "reason": reason,
+                "entry": entry,
+                "stop_loss": sl,
+                "take_profit": tp,
+                "r_multiple": payload.get("r_multiple"),
+                "candle_timestamp": payload.get("timestamp"),
+                "adaptive_context": extra_dict.get("adaptive_context"),
+                "risk": risk_data or None,
+                "trade_context": extra_dict.get("trade_context"),
+            }
+            with open(self.decision_log_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record_line, default=str) + "\n")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed writing decision_history.jsonl: %s", exc)
+
         # Trigger optional Telegram notification on valid completed signal
         if send_telegram and direction in {"LONG", "SHORT"}:
             msg = (
@@ -165,6 +193,35 @@ class ORBJournal:
                 (int(limit),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def recent_diagnostics_summary(self, limit: int = 100) -> Dict[str, Any]:
+        """Summarize recent evaluated setups, diagnostic codes, and detected adaptive regimes."""
+        rows = self.recent(limit=limit)
+        by_event: Dict[str, int] = {}
+        by_diag: Dict[str, int] = {}
+        by_regime: Dict[str, int] = {}
+        for row in rows:
+            ev = str(row.get("event_type") or "unknown")
+            by_event[ev] = by_event.get(ev, 0) + 1
+            try:
+                payload = json.loads(row.get("payload_json") or "{}")
+            except Exception:
+                payload = {}
+            diag = str(payload.get("diagnostic_code") or row.get("direction") or "UNKNOWN")
+            by_diag[diag] = by_diag.get(diag, 0) + 1
+            extra = payload.get("extra") or {}
+            ac = payload.get("adaptive_context") or (extra.get("adaptive_context") if isinstance(extra, dict) else None)
+            if isinstance(ac, dict) and ac.get("regime"):
+                reg = str(ac["regime"])
+                by_regime[reg] = by_regime.get(reg, 0) + 1
+        return {
+            "evaluations_analyzed": len(rows),
+            "event_types": by_event,
+            "diagnostic_codes": by_diag,
+            "regimes_observed": by_regime,
+            "sqlite_path": str(self.path),
+            "decision_log_jsonl": str(self.decision_log_path),
+        }
 
     def export_csv(self, output_path: str | Path, _safe_root: Optional[Path] = None) -> Path:
         """Export all journal records to a CSV file.

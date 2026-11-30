@@ -417,3 +417,74 @@ def test_cli_analyze_trades_and_test_email(tmp_path, monkeypatch, capsys):
     cli.main()
     out2 = capsys.readouterr().out
     assert "Test email sent successfully" in out2
+
+
+def test_jsonl_decision_and_trade_history_persistence(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "persisted_j.sqlite3"
+    monkeypatch.setenv("ORB_JOURNAL_PATH", str(db))
+
+    oj = ORBJournal()
+    sig = Signal(
+        direction="NO TRADE",
+        entry=None,
+        sl=None,
+        tp=None,
+        r_multiple=0.0,
+        reason="NO TRADE: market regime uncertain.",
+        checklist={"regime_approved": False},
+        timestamp="2026-11-30T16:00:00+00:00",
+        diagnostic_code="NO_ELIGIBLE_ADAPTIVE_SIGNAL",
+        strategy_name="ADAPTIVE_META",
+    )
+    oj.log(
+        "skipped_setup",
+        sig,
+        extra={
+            "adaptive_context": {
+                "regime": "UNCERTAIN",
+                "confidence": 0.45,
+                "rejected_strategies": [("HTF_SWING_BREAKOUT", "HTF_ADX_WEAK")],
+            }
+        },
+        send_telegram=False,
+    )
+
+    assert oj.decision_log_path.exists()
+    lines = [json.loads(line) for line in oj.decision_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert lines[0]["adaptive_context"]["regime"] == "UNCERTAIN"
+    assert lines[0]["diagnostic_code"] == "NO_ELIGIBLE_ADAPTIVE_SIGNAL"
+
+    diag = oj.recent_diagnostics_summary()
+    assert diag["evaluations_analyzed"] == 1
+    assert diag["regimes_observed"]["UNCERTAIN"] == 1
+
+    tj = TradeAnalysisJournal(path=db)
+    tj.record_trade_entry(
+        client_order_id="LOG_T1",
+        symbol="XAUTUSD",
+        direction="LONG",
+        entry_price=3630.0,
+        stop_loss=3620.0,
+        take_profit=3655.0,
+        risk_usd=0.05,
+        signal_reason="Test entry jsonl",
+    )
+    assert tj.update_entry_fill("LOG_T1", actual_entry_price=3630.5, exchange_order_id="EX_1") is True
+    tj.record_trade_exit(
+        client_order_id="LOG_T1",
+        exit_price=3655.0,
+        exit_reason="TAKE_PROFIT",
+        gross_pnl_usd=0.12,
+        fees_usd=0.004,
+        net_pnl_usd=0.116,
+    )
+    t_lines = [json.loads(line) for line in tj.trade_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [x["event"] for x in t_lines] == ["TRADE_ENTRY", "TRADE_FILL_UPDATED", "TRADE_CLOSED"]
+
+    import cli
+    monkeypatch.setattr(sys, "argv", ["cli.py", "analyze-trades"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "RECENT EVALUATION & REGIME LOG SUMMARY" in out
+    assert "UNCERTAIN" in out
