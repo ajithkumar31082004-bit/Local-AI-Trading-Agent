@@ -60,14 +60,21 @@ DEFAULT_STRATEGY_REGISTRY: Dict[str, StrategyModule] = {
     "TREND_FOLLOWING": StrategyModule(
         name="TREND_FOLLOWING",
         evaluator=evaluate_trend_following,
-        allowed_regimes=(MarketRegime.TRENDING_BULLISH, MarketRegime.TRENDING_BEARISH),
+        allowed_regimes=(
+            MarketRegime.TRENDING_BULLISH,
+            MarketRegime.TRENDING_BEARISH,
+            MarketRegime.UNCERTAIN,
+            MarketRegime.VOLATILE_BREAKOUT,
+        ),
         default_prior_weight=1.0,
     ),
     "VWAP_EMA": StrategyModule(
         name="VWAP_EMA",
         evaluator=evaluate_vwap_ema,
         allowed_regimes=(MarketRegime.TRENDING_BULLISH, MarketRegime.TRENDING_BEARISH),
-        default_prior_weight=1.0,
+        default_prior_weight=0.0,
+        enabled_by_default=False,
+        default_suspension_reason="Disabled by default: negative recent expectancy (PF 0.82 live, 18% long WR) pending positive walk-forward validation.",
     ),
     "ORB": StrategyModule(
         name="ORB",
@@ -326,7 +333,7 @@ class AdaptiveStrategyMetaLearner:
         base_q = float(getattr(self.cfg, "min_signal_quality_score", 0.65))
         if len(recent_portfolio_rs) >= 3 and sum(recent_portfolio_rs[-3:]) <= -2.0:
             self.state.adapted_params["min_signal_quality_score"] = round(_clamp(base_q + 0.08, 0.60, 0.85), 2)
-        elif recent_portfolio_rs and sum(recent_portfolio_rs) > 2.0:
+        else:
             self.state.adapted_params["min_signal_quality_score"] = round(_clamp(base_q, 0.60, 0.80), 2)
 
         self.state.last_synced_at = now_iso
@@ -544,11 +551,17 @@ def select_adaptive_signal(
                 raw_signals[name] = _dummy_signal(name, "NO TRADE: disallowed in TRENDING_BEARISH.", "DISALLOWED_IN_TRENDING_BEARISH")
                 rejected.append((name, "DISALLOWED_IN_TRENDING_BEARISH"))
                 continue
-        elif low_conf_uncertain or (regime_res.regime not in mod.allowed_regimes):
-            code = "REGIME_UNCERTAIN" if low_conf_uncertain else f"DISALLOWED_IN_{regime_val}"
-            raw_signals[name] = _dummy_signal(name, f"NO TRADE: disallowed in {regime_val}.", code)
-            rejected.append((name, code))
-            continue
+        else:
+            allows_uncertain = MarketRegime.UNCERTAIN in mod.allowed_regimes
+            if regime_res.regime not in mod.allowed_regimes:
+                code = "REGIME_UNCERTAIN" if low_conf_uncertain else f"DISALLOWED_IN_{regime_val}"
+                raw_signals[name] = _dummy_signal(name, f"NO TRADE: disallowed in {regime_val}.", code)
+                rejected.append((name, code))
+                continue
+            if low_conf_uncertain and not allows_uncertain:
+                raw_signals[name] = _dummy_signal(name, f"NO TRADE: disallowed in {regime_val}.", "REGIME_UNCERTAIN")
+                rejected.append((name, "REGIME_UNCERTAIN"))
+                continue
 
         suspended, susp_reason = learner.is_suspended(name)
         if suspended:

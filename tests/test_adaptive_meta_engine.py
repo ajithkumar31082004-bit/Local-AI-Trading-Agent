@@ -44,7 +44,10 @@ def test_meta_learner_disables_negative_edge_defaults_and_suspends_losers(tmp_pa
     assert learner.get_strategy_weight("LIQUIDITY_SWEEP") == 0.0
     assert learner.is_suspended("ATR_COMPRESSION_BREAKOUT")[0] is True
     assert learner.get_strategy_weight("ATR_COMPRESSION_BREAKOUT") == 0.0
+    assert learner.is_suspended("VWAP_EMA")[0] is True
+    assert learner.get_strategy_weight("VWAP_EMA") == 0.0
     assert DEFAULT_STRATEGY_REGISTRY["HTF_SWING_BREAKOUT"].self_regime_gated is True
+    assert MarketRegime.UNCERTAIN in DEFAULT_STRATEGY_REGISTRY["TREND_FOLLOWING"].allowed_regimes
 
     trades = []
     # 6 losing ORB trades -> must auto-suspend an initially-enabled strategy
@@ -158,6 +161,37 @@ def test_select_adaptive_signal_respects_regime_suspension_and_conflicts(tmp_pat
     assert conflict_res.decision == "CONFLICT_REJECTED"
     assert conflict_res.winning_signal.direction == "NO TRADE"
     assert conflict_res.winning_signal.diagnostic_code == "CONFLICTING_SIGNALS"
+
+    # Under UNCERTAIN (low confidence), self-confirming TREND_FOLLOWING is still permitted while RANGING blocks it
+    monkeypatch.setattr(
+        "services.adaptive_meta_engine.detect_market_regime",
+        lambda f, c: RegimeDetectionResult(
+            regime=MarketRegime.UNCERTAIN,
+            confidence=0.45,
+            allowed_strategies=[],
+            disallowed_strategies=[],
+            rationale="Mock uncertain regime",
+            metrics={},
+        ),
+    )
+    unc_res = select_adaptive_signal(df, cfg=cfg, meta_learner=learner)
+    assert unc_res.decision == "ADAPTIVE_TRADE_SELECTED"
+    assert unc_res.winning_signal.strategy_name == "TREND_FOLLOWING"
+
+    monkeypatch.setattr(
+        "services.adaptive_meta_engine.detect_market_regime",
+        lambda f, c: RegimeDetectionResult(
+            regime=MarketRegime.RANGING,
+            confidence=0.80,
+            allowed_strategies=[],
+            disallowed_strategies=["TREND_FOLLOWING"],
+            rationale="Mock ranging regime",
+            metrics={},
+        ),
+    )
+    rng_res = select_adaptive_signal(df, cfg=cfg, meta_learner=learner)
+    assert rng_res.decision == "NO_ELIGIBLE_SIGNAL"
+    assert ("TREND_FOLLOWING", "DISALLOWED_IN_RANGING") in rng_res.rejected_strategies
 
 
 def test_self_retrain_enforces_bounds_and_oos_hysteresis(tmp_path, monkeypatch):

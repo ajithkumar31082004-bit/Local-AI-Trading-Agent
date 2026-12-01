@@ -323,7 +323,7 @@ def run_backtest(
             if can_evaluate:
                 loc = ts_to_iloc[ts]
                 is_htf_swing = (
-                    strat_type.upper() in {"HTF_SWING_BREAKOUT", "HTF_BREAKOUT"}
+                    strat_type.upper() in {"HTF_SWING_BREAKOUT", "HTF_BREAKOUT", "ADAPTIVE", "META", "META_ADAPTIVE", "MULTI", "MULTI_STRATEGY", "PORTFOLIO", "ARBITRATED"}
                     or getattr(strategy_eval_fn, "__name__", "") == "evaluate_htf_swing_breakout"
                 )
                 lookback_bars = 900 if is_htf_swing else 300
