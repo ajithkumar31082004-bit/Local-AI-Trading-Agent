@@ -488,3 +488,107 @@ def test_jsonl_decision_and_trade_history_persistence(tmp_path, monkeypatch, cap
     out = capsys.readouterr().out
     assert "RECENT EVALUATION & REGIME LOG SUMMARY" in out
     assert "UNCERTAIN" in out
+
+
+def test_reconcile_updates_actual_fill_and_daily_risk_cooldown(tmp_path, monkeypatch):
+    monkeypatch.setattr("services.trade_review_service.send_email_alert", lambda *a, **kw: True)
+    monkeypatch.setattr("services.trade_review_service.send_telegram_alert", lambda *a, **kw: True)
+    monkeypatch.setattr("services.delta_live_executor.send_telegram_alert", lambda *a, **kw: True)
+
+    from risk.position_sizing import DailyRiskState
+    from services.trade_review_service import reconcile_live_trades
+
+    cfg = ORBSettings(
+        mode="LIVE",
+        live_trading_acknowledged="YES",
+        api_key="k",
+        api_secret="s",
+        risk_pct=1.0,
+        max_trades_per_day=5,
+        cooldown_after_loss_minutes=60,
+        state_path=tmp_path / "risk.json",
+        journal_path=tmp_path / "journal.sqlite3",
+    )
+    rec_svc = DeltaReconciliationService(db_path=tmp_path / "live_orders.sqlite3")
+    tj = TradeAnalysisJournal(path=tmp_path / "journal.sqlite3")
+    risk_state = DailyRiskState(path=tmp_path / "risk.json", cfg=cfg)
+    client = DeltaExchangeClient(api_key="k", api_secret="s")
+
+    # Verify Delta average_fill_price is captured during order reconciliation
+    rec_svc.record_intent("ORB_FILL_TEST", "2026-12-03 20:55:00+05:30", "XAUTUSD", "buy", 1, 3749.44, 3738.67, 3774.81)
+    monkeypatch.setattr(
+        client,
+        "get_order_by_client_id",
+        lambda cid: {
+            "success": True,
+            "result": {"id": "EX_101", "state": "closed", "size": 1, "unfilled_size": 0, "average_fill_price": "3745.93"},
+        },
+    )
+    reconciled = rec_svc.reconcile_with_exchange("ORB_FILL_TEST", client)
+    assert reconciled is not None
+    assert reconciled.avg_fill_price == pytest.approx(3745.93)
+
+    now_dt = datetime.now(timezone.utc)
+    risk_state.reserve_trade(now_dt)
+    tj.record_trade_entry(
+        client_order_id="ORB_FILL_TEST",
+        exchange_order_id="EX_101",
+        candle_timestamp="2026-12-03 20:55:00+05:30",
+        entry_timestamp=(now_dt - timedelta(minutes=20)).isoformat(),
+        mode="LIVE",
+        symbol="XAUTUSD",
+        strategy_name="TREND_FOLLOWING",
+        direction="LONG",
+        entry_price=3749.44,
+        actual_entry_price=3749.44,
+        stop_loss=3738.67,
+        take_profit=3774.81,
+        lots=1,
+        risk_usd=0.012,
+        account_equity_entry=5.53,
+    )
+
+    acc_svc = MagicMock()
+    acc_svc.get_account_state.return_value = DeltaAccountState(
+        is_valid=True,
+        equity=Decimal("5.52"),
+        available_margin=Decimal("5.52"),
+        used_margin=Decimal("0.00"),
+        unrealized_pnl=Decimal("0.00"),
+        currency="USD",
+        open_positions=[],
+        open_orders=[],
+        last_synced_at=now_dt,
+    )
+    monkeypatch.setattr(
+        client,
+        "get_fills",
+        lambda product_id=None, page_size=50: {
+            "success": True,
+            "result": [
+                {"product_id": 131253, "order_id": "EX_101", "side": "buy", "size": 1, "price": "3745.93", "commission": "0.00044", "created_at": (now_dt - timedelta(minutes=19)).isoformat()},
+                {"product_id": 131253, "order_id": "EX_102", "side": "sell", "size": 1, "price": "3737.94", "commission": "0.00044", "created_at": now_dt.isoformat()},
+            ],
+        },
+    )
+
+    closed = reconcile_live_trades(
+        journal=tj,
+        reconciliation_service=rec_svc,
+        account_service=acc_svc,
+        client=client,
+        symbol="XAUTUSD",
+        product_id=131253,
+        risk_state=risk_state,
+    )
+    assert len(closed) == 1
+    assert closed[0]["actual_entry_price"] == pytest.approx(3745.93)
+    # Gross = (3737.94 - 3745.93) * 0.001 = -0.00799; net = -0.00799 - 0.00088 = -0.00887
+    assert closed[0]["net_pnl_usd"] == pytest.approx(-0.0089, abs=1e-4)
+
+    # DailyRiskState must now reflect realized loss and enforce 60m cooldown
+    allowed, reason, state_dict = risk_state.can_trade(now_dt + timedelta(minutes=5))
+    assert state_dict["realized_pnl"] < 0.0
+    assert state_dict["last_loss_at"] is not None
+    assert allowed is False
+    assert "cooldown" in reason.lower()

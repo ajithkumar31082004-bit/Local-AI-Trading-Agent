@@ -150,6 +150,7 @@ def record_and_notify_live_entry(
     take_profit: float,
     lots: int,
     order_status: str,
+    actual_entry_price: Optional[float] = None,
     risk_usd: Optional[float] = None,
     account_equity: Optional[float] = None,
     trade_context: Optional[Dict[str, Any]] = None,
@@ -167,6 +168,10 @@ def record_and_notify_live_entry(
     if eq is None:
         eq = _safe_float(account_equity)
 
+    resolved_actual_entry = _safe_float(actual_entry_price)
+    if resolved_actual_entry is None and order_status == "FILLED":
+        resolved_actual_entry = entry_price
+
     journal.record_trade_entry(
         client_order_id=client_order_id,
         exchange_order_id=exchange_order_id,
@@ -177,7 +182,7 @@ def record_and_notify_live_entry(
         strategy_name=strategy_name,
         direction=direction,
         entry_price=entry_price,
-        actual_entry_price=entry_price if order_status == "FILLED" else None,
+        actual_entry_price=resolved_actual_entry,
         stop_loss=stop_loss,
         take_profit=take_profit,
         expected_r=expected_r,
@@ -260,6 +265,7 @@ def reconcile_live_trades(
     settling_asset: str = "USD",
     contract_value: float = 0.001,
     mode: str = "LIVE",
+    risk_state: Any = None,
 ) -> List[Dict[str, Any]]:
     """Detect closed or cancelled live trades, log gain/loss analysis, and send close emails."""
     open_trades = journal.get_open_trades(symbol=symbol, mode=mode)
@@ -364,6 +370,20 @@ def reconcile_live_trades(
             for f in closing_fills
         ) / total_qty
 
+        entry_qty = sum(abs(float(f.get("size") or 0)) for f in entry_fills)
+        if entry_qty > 0:
+            fill_entry_px = sum(
+                abs(float(f.get("size") or 0)) * float(f.get("price") or 0)
+                for f in entry_fills
+            ) / entry_qty
+            if fill_entry_px > 0:
+                journal.update_entry_fill(
+                    cid,
+                    actual_entry_price=round(fill_entry_px, 4),
+                    exchange_order_id=trade.get("exchange_order_id"),
+                )
+                trade["actual_entry_price"] = round(fill_entry_px, 4)
+
         entry_px = _safe_float(trade.get("actual_entry_price")) or _safe_float(trade.get("entry_price")) or weighted_px
         has_exchange_rpnl = any(f.get("realized_pnl") is not None and f.get("realized_pnl") != "" for f in closing_fills)
         if has_exchange_rpnl:
@@ -377,7 +397,8 @@ def reconcile_live_trades(
         net_pnl = gross_pnl - fees_paid
 
         last_fill_ts = max((_fill_timestamp_seconds(f) or time.time()) for f in closing_fills)
-        exit_iso = datetime.fromtimestamp(last_fill_ts, tz=timezone.utc).isoformat()
+        exit_dt = datetime.fromtimestamp(last_fill_ts, tz=timezone.utc)
+        exit_iso = exit_dt.isoformat()
         exit_reason = _infer_exit_reason(
             direction,
             weighted_px,
@@ -396,6 +417,12 @@ def reconcile_live_trades(
             account_equity_exit=float(acc_state.equity) if acc_state.equity is not None else None,
         )
         if closed:
+            if risk_state is not None:
+                try:
+                    eq_base = _safe_float(trade.get("account_equity_entry")) or float(acc_state.equity or 1.0)
+                    risk_state.record_result(net_pnl, eq_base, now=exit_dt)
+                except Exception:
+                    pass
             try:
                 from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner
                 AdaptiveStrategyMetaLearner(

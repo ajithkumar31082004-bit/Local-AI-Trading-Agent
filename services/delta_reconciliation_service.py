@@ -185,7 +185,10 @@ class DeltaReconciliationService:
             total_size = int(order_data.get("size", rec.size))
             unfilled = int(order_data.get("unfilled_size", 0))
             filled = max(0, total_size - unfilled)
-            avg_fill = float(order_data["avg_fill_price"]) if order_data.get("avg_fill_price") else None
+            raw_avg = order_data.get("average_fill_price")
+            if raw_avg in (None, ""):
+                raw_avg = order_data.get("avg_fill_price")
+            avg_fill = float(raw_avg) if raw_avg not in (None, "") else None
 
             # Normalize Delta order state
             status_map = {

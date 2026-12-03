@@ -297,11 +297,20 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 else:
                     filled_size = 0
 
+                raw_avg = order_result.get("average_fill_price")
+                if raw_avg in (None, ""):
+                    raw_avg = order_result.get("avg_fill_price")
+                try:
+                    actual_avg_fill = float(raw_avg) if raw_avg not in (None, "") else None
+                except (TypeError, ValueError):
+                    actual_avg_fill = None
+
                 self.reconciliation_service.update_result(
                     client_order_id=client_order_id,
                     status=status,
                     exchange_order_id=exchange_id,
                     filled_size=filled_size,
+                    avg_fill_price=actual_avg_fill,
                     raw_response=data,
                 )
 
@@ -347,6 +356,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                         direction=clean_dir,
                         candle_timestamp=candle_timestamp,
                         entry_price=aligned_entry,
+                        actual_entry_price=actual_avg_fill,
                         stop_loss=aligned_sl,
                         take_profit=aligned_tp,
                         lots=int(risk_dec.lots),
@@ -501,6 +511,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
             settling_asset=settling_asset,
             contract_value=contract_value,
             mode=self.cfg.mode,
+            risk_state=self.risk_state,
         )
 
     def manage_open_positions(self, current_price: float) -> Optional[str]:
