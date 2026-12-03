@@ -1,6 +1,7 @@
 """CLI entry point for XAUTUSD ORB + EMA20 + Volume. Alert-only; never places live orders."""
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import time
@@ -16,7 +17,11 @@ from indicators.orb_indicators import add_orb_indicators
 from risk.position_sizing import size_position, DailyRiskState
 from journal.orb_journal import ORBJournal, send_email_alert
 from journal.trade_analysis import TradeAnalysisJournal
-from services.trade_review_service import extract_trade_context
+from services.trade_review_service import (
+    extract_trade_context,
+    record_and_notify_live_entry,
+    reconcile_simulated_alert_trades,
+)
 from backtest.orb_backtest import run_backtest
 from zoneinfo import ZoneInfo
 from datetime import time as time_of_day
@@ -112,6 +117,13 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
             sig.reason = f"NO TRADE: Real account verification failed: {account_state.error}"
             return sig
         effective_equity = float(account_state.equity)
+    elif settings.mode == "ALERT_ONLY" and settings.api_key and not settings.api_key.startswith("<"):
+        try:
+            acc_state = DeltaAccountService().get_account_state()
+            if acc_state.is_valid and float(acc_state.equity) > 0:
+                effective_equity = float(acc_state.equity)
+        except Exception:
+            pass
 
     if sig.direction in {"LONG", "SHORT"}:
         allowed, reason, guard_state = risk_state.can_trade(now)
@@ -152,12 +164,37 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                     print(f"RESULT: {exec_res.get('message', exec_res.get('error'))}")
                     print("#" * 70)
                 else:
-                    try:
-                        risk_state.reserve_trade(now)
-                    except RuntimeError as exc:
-                        sig.direction, sig.entry, sig.sl, sig.tp, sig.r_multiple = "NO TRADE", None, None, None, 0.0
-                        sig.reason = f"NO TRADE: {exc}"
-                        sig.checklist["risk_ok"] = False
+                    tj = TradeAnalysisJournal()
+                    if tj.get_open_trades(symbol=settings.symbol, mode=settings.mode):
+                        print(f"\n[INFO] Simulated {settings.mode} position already open; skipping new simulated entry.")
+                    else:
+                        try:
+                            risk_state.reserve_trade(now)
+                            ts_hash = hashlib.sha256(str(sig.timestamp).encode("utf-8")).hexdigest()[:8]
+                            sim_cid = f"{settings.mode}_{int(time.time())}_{ts_hash}"
+                            record_and_notify_live_entry(
+                                journal=tj,
+                                client_order_id=sim_cid,
+                                exchange_order_id=None,
+                                symbol=settings.symbol,
+                                direction=sig.direction,
+                                candle_timestamp=str(sig.timestamp),
+                                entry_price=sig.entry,
+                                actual_entry_price=sig.entry,
+                                stop_loss=sig.sl,
+                                take_profit=sig.tp,
+                                lots=int(risk_result.lots),
+                                order_status="SIMULATED",
+                                risk_usd=float(risk_result.estimated_loss_at_sl),
+                                account_equity=effective_equity,
+                                trade_context=trade_context,
+                                mode=settings.mode,
+                            )
+                            print(f"\n[{settings.mode} TRADE LOGGED] {sig.direction} {risk_result.lots} {settings.symbol} @ {sig.entry:.2f} (SL {sig.sl:.2f}, TP {sig.tp:.2f})")
+                        except RuntimeError as exc:
+                            sig.direction, sig.entry, sig.sl, sig.tp, sig.r_multiple = "NO TRADE", None, None, None, 0.0
+                            sig.reason = f"NO TRADE: {exc}"
+                            sig.checklist["risk_ok"] = False
 
     enriched_frame = frame
     if not frame.empty:
@@ -409,6 +446,24 @@ def main():
                         last_timestamp = cur_ts
                         print("\n" + "-" * 70)
                         print(f"[{now_dt.strftime('%H:%M:%S')}] New completed 5m candle detected: {cur_ts} (Total completed bars: {len(frame)})")
+                        if settings.mode in {"ALERT_ONLY", "PAPER"} and not frame.empty:
+                            sim_closed = reconcile_simulated_alert_trades(
+                                frame,
+                                journal=TradeAnalysisJournal(),
+                                cfg=settings,
+                                symbol=args.symbol,
+                                mode=settings.mode,
+                                risk_state=DailyRiskState(),
+                                send_notifications=(settings.mode == "ALERT_ONLY"),
+                            )
+                            for ct in sim_closed:
+                                print(
+                                    f"\n[{now_dt.strftime('%H:%M:%S')}] [{settings.mode} TRADE CLOSED - {ct.get('outcome_label')}] "
+                                    f"{ct.get('direction')} {ct.get('symbol')} | "
+                                    f"Net P&L: ${float(ct.get('net_pnl_usd') or 0.0):+.4f} "
+                                    f"({ct.get('realized_r', 0.0):+.2f}R) via {ct.get('exit_reason')}\n"
+                                    f"  Review: {ct.get('post_trade_review')}"
+                                )
                         sig = show_signal(frame, args.equity, reserve_alert=True, strategy=args.strategy)
                         if sig.direction in {"LONG", "SHORT"}:
                             if sig.direction != last_direction:
@@ -449,7 +504,7 @@ def main():
                         if ratchet_msg:
                             print(f"\n[{now_dt.strftime('%H:%M:%S')}] 🛡️ {ratchet_msg}")
 
-                        closed_trades = executor.reconcile_closed_trades()
+                        closed_trades = executor.reconcile_closed_trades(candles=frame)
                         for ct in closed_trades:
                             print(
                                 f"\n[{now_dt.strftime('%H:%M:%S')}] [TRADE CLOSED - {ct.get('outcome_label')}] "

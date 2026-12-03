@@ -592,3 +592,122 @@ def test_reconcile_updates_actual_fill_and_daily_risk_cooldown(tmp_path, monkeyp
     assert state_dict["last_loss_at"] is not None
     assert allowed is False
     assert "cooldown" in reason.lower()
+
+
+def test_simulated_alert_trade_reconciliation_and_why_gain_loss_logs(tmp_path, monkeypatch):
+    monkeypatch.setattr("services.trade_review_service.send_email_alert", lambda *a, **kw: True)
+    monkeypatch.setattr("services.trade_review_service.send_telegram_alert", lambda *a, **kw: True)
+
+    from risk.position_sizing import DailyRiskState
+    from services.trade_review_service import reconcile_simulated_alert_trades
+
+    cfg = ORBSettings(
+        mode="ALERT_ONLY",
+        risk_pct=1.0,
+        max_trades_per_day=5,
+        state_path=tmp_path / "risk.json",
+        journal_path=tmp_path / "journal.sqlite3",
+        paper_initial_equity=5.52,
+    )
+    tj = TradeAnalysisJournal(path=tmp_path / "journal.sqlite3")
+    risk_state = DailyRiskState(path=tmp_path / "risk.json", cfg=cfg)
+
+    t0 = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)
+    # Case 1: ALERT_ONLY LONG trade that reaches +1.2R then hits SL inside 15m EMA20 against 1h EMA
+    tj.record_trade_entry(
+        client_order_id="ALERT_LOSS_1",
+        candle_timestamp=t0.isoformat(),
+        entry_timestamp=t0.isoformat(),
+        mode="ALERT_ONLY",
+        symbol="XAUTUSD",
+        strategy_name="TREND_FOLLOWING",
+        direction="LONG",
+        entry_price=3700.0,
+        actual_entry_price=3700.0,
+        stop_loss=3690.0,
+        take_profit=3722.0,
+        expected_r=2.0,
+        lots=1,
+        risk_usd=0.012,
+        account_equity_entry=5.52,
+        indicator_snapshot={
+            "ema20_1h": 3690.0,
+            "ema50_1h": 3710.0,
+            "ema20_15m": 3685.0,
+            "extension_atr": 1.65,
+            "volume_ratio": 0.85,
+            "adx_1h": 24.0,
+        },
+    )
+    bars_loss = pd.DataFrame(
+        {
+            "Open": [3700.0, 3705.0, 3708.0],
+            "High": [3702.0, 3712.0, 3709.0],
+            "Low": [3699.0, 3701.0, 3689.0],
+            "Close": [3701.0, 3710.0, 3690.0],
+            "Volume": [1000.0, 1200.0, 1500.0],
+        },
+        index=pd.DatetimeIndex([t0, t0 + timedelta(minutes=5), t0 + timedelta(minutes=10)], tz="UTC"),
+    )
+    closed_l = reconcile_simulated_alert_trades(
+        bars_loss, journal=tj, cfg=cfg, mode="ALERT_ONLY", risk_state=risk_state, send_notifications=True
+    )
+    assert len(closed_l) == 1
+    assert closed_l[0]["outcome_label"] == "LOSS"
+    rev_l = closed_l[0]["post_trade_review"]
+    assert "Why LOSS:" in rev_l
+    assert "entered counter to 1h EMA20/EMA50 trend" in rev_l
+    assert "chased extended entry" in rev_l
+    assert "sat inside 15m EMA20" in rev_l
+    assert "moved +1.20R in favor" in rev_l
+    assert closed_l[0]["mfe_r"] == pytest.approx(1.2)
+
+    # Case 2: ALERT_ONLY SHORT trade that hits TP cleanly
+    t1 = t0 + timedelta(minutes=30)
+    tj.record_trade_entry(
+        client_order_id="ALERT_WIN_1",
+        candle_timestamp=t1.isoformat(),
+        entry_timestamp=t1.isoformat(),
+        mode="ALERT_ONLY",
+        symbol="XAUTUSD",
+        strategy_name="TREND_FOLLOWING",
+        direction="SHORT",
+        entry_price=3680.0,
+        actual_entry_price=3680.0,
+        stop_loss=3690.0,
+        take_profit=3658.0,
+        expected_r=2.0,
+        lots=1,
+        risk_usd=0.012,
+        account_equity_entry=5.51,
+        indicator_snapshot={
+            "ema20_1h": 3695.0,
+            "ema50_1h": 3710.0,
+            "ema20_15m": 3692.0,
+            "extension_atr": -0.8,
+            "volume_ratio": 1.6,
+            "adx_1h": 31.0,
+        },
+    )
+    bars_win = pd.DataFrame(
+        {
+            "Open": [3680.0, 3675.0],
+            "High": [3681.0, 3676.0],
+            "Low": [3672.0, 3657.0],
+            "Close": [3675.0, 3659.0],
+            "Volume": [1200.0, 1800.0],
+        },
+        index=pd.DatetimeIndex([t1, t1 + timedelta(minutes=5)], tz="UTC"),
+    )
+    closed_w = reconcile_simulated_alert_trades(
+        bars_win, journal=tj, cfg=cfg, mode="ALERT_ONLY", risk_state=risk_state, send_notifications=True
+    )
+    assert len(closed_w) == 1
+    assert closed_w[0]["outcome_label"] == "WIN"
+    rev_w = closed_w[0]["post_trade_review"]
+    assert "Why WIN:" in rev_w
+    assert "1h EMA trend aligned" in rev_w
+    assert "strong 1h trend (ADX=31.0)" in rev_w
+
+    jsonl_events = [json.loads(line) for line in tj.trade_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [e["event"] for e in jsonl_events] == ["TRADE_ENTRY", "TRADE_CLOSED", "TRADE_ENTRY", "TRADE_CLOSED"]

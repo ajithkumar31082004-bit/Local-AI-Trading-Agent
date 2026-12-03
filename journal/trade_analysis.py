@@ -49,8 +49,11 @@ def _build_post_trade_review(
     hold_minutes: Optional[float],
     checklist: Dict[str, Any],
     snapshot: Dict[str, Any],
+    direction: Optional[str] = None,
+    stop_loss: Optional[float] = None,
+    mfe_r: Optional[float] = None,
 ) -> str:
-    """Create a deterministic human-readable diagnostic review for a closed trade."""
+    """Create a deterministic human-readable diagnostic review explaining why a trade won or lost."""
     parts: List[str] = []
     r_str = f"{realized_r:+.2f}R" if realized_r is not None else "N/A"
     parts.append(f"Result: {outcome_label} (${net_pnl_usd:+.4f}, {r_str}) via {exit_reason}.")
@@ -58,22 +61,68 @@ def _build_post_trade_review(
     if hold_minutes is not None:
         parts.append(f"Hold duration: {hold_minutes:.1f} min.")
 
+    if mfe_r is not None:
+        parts.append(f"Max Favorable Excursion: +{mfe_r:.2f}R.")
+
     if risk_usd and risk_usd > 0 and fees_usd > 0:
         fee_pct_of_risk = (fees_usd / risk_usd) * 100.0
         parts.append(f"Fees=${fees_usd:.4f} ({fee_pct_of_risk:.1f}% of planned risk).")
         if fee_pct_of_risk > 30.0:
             parts.append("Observation: High fee drag relative to risk budget; avoid tight stops or oversizing fees.")
 
+    dir_upper = str(direction or "").upper()
+    ema20_1h = _safe_float(snapshot.get("ema20_1h"))
+    ema50_1h = _safe_float(snapshot.get("ema50_1h"))
+    ema20_15m = _safe_float(snapshot.get("ema20_15m"))
+    adx_1h = _safe_float(snapshot.get("adx_1h"))
+    ext_atr = _safe_float(snapshot.get("extension_atr"))
+    vol_ratio = _safe_float(snapshot.get("volume_ratio"))
+
+    why_reasons: List[str] = []
     if outcome_label == "LOSS":
         if hold_minutes is not None and hold_minutes < 15.0:
             parts.append("Lesson: Fast stop-out (<15m); verify breakout bar was not overextended above 15m EMA20.")
         elif exit_reason == "STOP_LOSS":
-            parts.append("Lesson: Protective SL respected; review 1h ADX/EMA slope and 15m volume confirmation for weakness.")
+            parts.append("Lesson: Protective SL respected; review HTF alignment, stop placement, and pullback momentum.")
+
+        if dir_upper in {"LONG", "SHORT"} and ema20_1h is not None and ema50_1h is not None:
+            counter_1h = (dir_upper == "LONG" and ema20_1h < ema50_1h) or (dir_upper == "SHORT" and ema20_1h > ema50_1h)
+            if counter_1h:
+                why_reasons.append("entered counter to 1h EMA20/EMA50 trend")
+        if ext_atr is not None and abs(ext_atr) >= 1.5:
+            why_reasons.append(f"chased extended entry ({abs(ext_atr):.2f} ATR from EMA)")
+        if vol_ratio is not None and vol_ratio < 1.0:
+            why_reasons.append(f"below-average entry volume ({vol_ratio:.2f}x < 1.0x)")
+        if stop_loss is not None and ema20_15m is not None and dir_upper in {"LONG", "SHORT"}:
+            sl_inside_15m = (dir_upper == "LONG" and stop_loss > ema20_15m) or (dir_upper == "SHORT" and stop_loss < ema20_15m)
+            if sl_inside_15m:
+                why_reasons.append(f"SL ({stop_loss:.2f}) sat inside 15m EMA20 ({ema20_15m:.2f}) pullback zone")
+        if mfe_r is not None:
+            if mfe_r >= 1.0:
+                why_reasons.append(f"moved +{mfe_r:.2f}R in favor before reversing ahead of TP")
+            elif mfe_r < 0.35:
+                why_reasons.append(f"weak follow-through (peak +{mfe_r:.2f}R before reversal)")
+        if not why_reasons:
+            why_reasons.append("adverse post-entry price reversal tagged protective stop")
+        parts.append("Why LOSS: " + "; ".join(why_reasons) + ".")
     elif outcome_label == "WIN":
         if exit_reason == "TAKE_PROFIT":
             parts.append("Lesson: Take-profit target achieved; HTF trend + breakout confirmation worked as designed.")
         else:
-            parts.append("Lesson: Profitable exit captured; compare realized R against 2.5R target.")
+            parts.append("Lesson: Profitable exit captured; compare realized R against target.")
+        if dir_upper in {"LONG", "SHORT"} and ema20_1h is not None and ema50_1h is not None:
+            aligned_1h = (dir_upper == "LONG" and ema20_1h > ema50_1h) or (dir_upper == "SHORT" and ema20_1h < ema50_1h)
+            if aligned_1h:
+                why_reasons.append("1h EMA trend aligned")
+        if adx_1h is not None and adx_1h >= 22.0:
+            why_reasons.append(f"strong 1h trend (ADX={adx_1h:.1f})")
+        if vol_ratio is not None and vol_ratio >= 1.0:
+            why_reasons.append(f"confirmed volume ({vol_ratio:.2f}x)")
+        if ext_atr is not None and abs(ext_atr) <= 1.2:
+            why_reasons.append(f"disciplined non-extended entry ({abs(ext_atr):.2f} ATR)")
+        if not why_reasons:
+            why_reasons.append("clean post-entry momentum reached exit target")
+        parts.append("Why WIN: " + "; ".join(why_reasons) + ".")
 
     diag_bits = []
     for key in ("adx_1h", "volume_ratio", "extension_atr", "atr_15m"):
@@ -326,6 +375,7 @@ class TradeAnalysisJournal:
         net_pnl_usd: Optional[float] = None,
         exit_timestamp: Optional[str] = None,
         account_equity_exit: Optional[float] = None,
+        mfe_r: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Close an OPEN trade with realized P&L, R-multiple, and diagnostic post-trade review."""
         with self._connect() as conn:
@@ -380,6 +430,9 @@ class TradeAnalysisJournal:
                 hold_minutes=hold_minutes,
                 checklist=checklist,
                 snapshot=snapshot,
+                direction=trade.get("direction"),
+                stop_loss=sl_px,
+                mfe_r=mfe_r,
             )
 
             now = _utcnow_iso()
@@ -424,6 +477,8 @@ class TradeAnalysisJournal:
             ).fetchone()
             hydrated = self._hydrate_row(dict(updated_row)) if updated_row else None
         if hydrated:
+            if mfe_r is not None:
+                hydrated["mfe_r"] = round(float(mfe_r), 3)
             self._append_trade_jsonl("TRADE_CLOSED", hydrated)
         return hydrated
 

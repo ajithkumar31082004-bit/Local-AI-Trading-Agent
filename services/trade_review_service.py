@@ -266,6 +266,7 @@ def reconcile_live_trades(
     contract_value: float = 0.001,
     mode: str = "LIVE",
     risk_state: Any = None,
+    candles: Optional[pd.DataFrame] = None,
 ) -> List[Dict[str, Any]]:
     """Detect closed or cancelled live trades, log gain/loss analysis, and send close emails."""
     open_trades = journal.get_open_trades(symbol=symbol, mode=mode)
@@ -406,6 +407,15 @@ def reconcile_live_trades(
             _safe_float(trade.get("take_profit")),
         )
 
+        mfe_r = _compute_mfe_r(
+            direction=direction,
+            entry_price=entry_px,
+            stop_loss=_safe_float(trade.get("stop_loss")),
+            candles=candles,
+            start_iso=trade.get("candle_timestamp") or trade.get("entry_timestamp"),
+            end_iso=exit_iso,
+        )
+
         closed = journal.record_trade_exit(
             client_order_id=cid,
             exit_price=round(weighted_px, 4),
@@ -415,6 +425,7 @@ def reconcile_live_trades(
             net_pnl_usd=net_pnl,
             exit_timestamp=exit_iso,
             account_equity_exit=float(acc_state.equity) if acc_state.equity is not None else None,
+            mfe_r=mfe_r,
         )
         if closed:
             if risk_state is not None:
@@ -438,6 +449,167 @@ def reconcile_live_trades(
                 f"Exit: ${weighted_px:.2f} ({exit_reason}) | Net P&L: ${net_pnl:+.4f} ({closed.get('realized_r', 0.0):+.2f}R)\n"
                 f"Review: {closed.get('post_trade_review')}"
             )
+            closed_results.append(closed)
+
+    return closed_results
+
+
+def _compute_mfe_r(
+    *,
+    direction: str,
+    entry_price: Optional[float],
+    stop_loss: Optional[float],
+    candles: Optional[pd.DataFrame],
+    start_iso: Optional[str],
+    end_iso: Optional[str],
+) -> Optional[float]:
+    """Compute max favorable excursion (in R) between entry and exit from completed OHLCV bars."""
+    if candles is None or candles.empty or entry_price is None or stop_loss is None:
+        return None
+    risk = abs(float(entry_price) - float(stop_loss))
+    if risk <= 1e-9:
+        return None
+    try:
+        idx = pd.to_datetime(candles.index, utc=True)
+        dt_start = _parse_iso(start_iso)
+        dt_end = _parse_iso(end_iso)
+        mask = pd.Series(True, index=candles.index)
+        if dt_start is not None:
+            mask &= idx >= dt_start
+        if dt_end is not None:
+            mask &= idx <= dt_end
+        sub = candles.loc[mask]
+        if sub.empty:
+            return None
+        if str(direction).upper() == "LONG":
+            fav = float(sub["High"].max()) - float(entry_price)
+        else:
+            fav = float(entry_price) - float(sub["Low"].min())
+        return round(max(0.0, fav / risk), 3)
+    except Exception:
+        return None
+
+
+def reconcile_simulated_alert_trades(
+    frame: Optional[pd.DataFrame],
+    *,
+    journal: TradeAnalysisJournal,
+    cfg: Any,
+    symbol: str = "XAUTUSD",
+    mode: str = "ALERT_ONLY",
+    risk_state: Any = None,
+    send_notifications: bool = True,
+) -> List[Dict[str, Any]]:
+    """Simulate SL/TP exits on open ALERT_ONLY trades using completed 5m bars so logs track win/loss causes."""
+    if frame is None or frame.empty:
+        return []
+    open_trades = journal.get_open_trades(symbol=symbol, mode=mode)
+    if not open_trades:
+        return []
+
+    from risk.position_sizing import estimate_lot_risk
+
+    idx_utc = pd.to_datetime(frame.index, utc=True)
+    closed_results: List[Dict[str, Any]] = []
+
+    for trade in open_trades:
+        cid = trade["client_order_id"]
+        direction = str(trade.get("direction") or "LONG").upper()
+        entry_px = _safe_float(trade.get("actual_entry_price")) or _safe_float(trade.get("entry_price"))
+        sl_px = _safe_float(trade.get("stop_loss"))
+        tp_px = _safe_float(trade.get("take_profit"))
+        lots = int(trade.get("lots") or 1)
+        if entry_px is None or sl_px is None or tp_px is None:
+            continue
+
+        start_dt = _parse_iso(trade.get("candle_timestamp")) or _parse_iso(trade.get("entry_timestamp"))
+        if start_dt is None:
+            continue
+
+        sub = frame.loc[idx_utc > start_dt]
+        if sub.empty:
+            continue
+
+        risk_dist = abs(entry_px - sl_px)
+        best_fav = 0.0
+        exit_price: Optional[float] = None
+        exit_reason: Optional[str] = None
+        exit_ts: Optional[str] = None
+
+        for bar_ts, bar in sub.iterrows():
+            hi = float(bar["High"])
+            lo = float(bar["Low"])
+            fav = (hi - entry_px) if direction == "LONG" else (entry_px - lo)
+            best_fav = max(best_fav, fav)
+
+            if direction == "LONG":
+                hit_sl = lo <= sl_px
+                hit_tp = hi >= tp_px
+            else:
+                hit_sl = hi >= sl_px
+                hit_tp = lo <= tp_px
+
+            # Conservative tie-break: SL checked before TP if both hit in the same candle
+            if hit_sl:
+                exit_price = sl_px
+                exit_reason = "STOP_LOSS"
+            elif hit_tp:
+                exit_price = tp_px
+                exit_reason = "TAKE_PROFIT"
+
+            if exit_price is not None:
+                exit_dt = bar_ts.to_pydatetime() if hasattr(bar_ts, "to_pydatetime") else _parse_iso(str(bar_ts))
+                if exit_dt and exit_dt.tzinfo is None:
+                    exit_dt = exit_dt.replace(tzinfo=timezone.utc)
+                exit_ts = (exit_dt or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+                break
+
+        if exit_price is None or exit_reason is None:
+            continue
+
+        contract_val = float(getattr(cfg, "contract_size_xaut", 0.001))
+        sign = 1.0 if direction == "LONG" else -1.0
+        gross_pnl = sign * (exit_price - entry_px) * lots * contract_val
+        _, fee_per_lot, slip_per_lot = estimate_lot_risk(entry_px, sl_px, cfg)
+        fees_paid = (fee_per_lot + slip_per_lot) * lots
+        net_pnl = gross_pnl - fees_paid
+        mfe_r = round(best_fav / risk_dist, 3) if risk_dist > 1e-9 else None
+        eq_start = _safe_float(trade.get("account_equity_entry")) or float(getattr(cfg, "paper_initial_equity", 10000.0))
+
+        closed = journal.record_trade_exit(
+            client_order_id=cid,
+            exit_price=round(exit_price, 4),
+            exit_reason=exit_reason,
+            gross_pnl_usd=gross_pnl,
+            fees_usd=fees_paid,
+            net_pnl_usd=net_pnl,
+            exit_timestamp=exit_ts,
+            account_equity_exit=round(eq_start + net_pnl, 6),
+            mfe_r=mfe_r,
+        )
+        if closed:
+            if risk_state is not None:
+                try:
+                    risk_state.record_result(net_pnl, eq_start, now=_parse_iso(exit_ts))
+                except Exception:
+                    pass
+            try:
+                from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner
+                AdaptiveStrategyMetaLearner(
+                    cfg=cfg,
+                    state_path=journal.path.parent / "adaptive_meta_state.json",
+                ).sync_from_journal(journal=journal)
+            except Exception:
+                pass
+            if send_notifications:
+                summary = journal.summarize_performance(limit=200)
+                subj, body = format_trade_close_email(closed, summary=summary)
+                send_email_alert(subj, body)
+                send_telegram_alert(
+                    f"🏁 [{mode} TRADE CLOSED - {closed['outcome_label']}] {direction} {symbol}\n"
+                    f"Exit: ${exit_price:.2f} ({exit_reason}) | Net P&L: ${net_pnl:+.4f} ({closed.get('realized_r', 0.0):+.2f}R)\n"
+                    f"Review: {closed.get('post_trade_review')}"
+                )
             closed_results.append(closed)
 
     return closed_results

@@ -489,7 +489,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
         """Reconcile all unconfirmed or pending orders with the exchange."""
         return self.reconciliation_service.reconcile_all_pending(self.client)
 
-    def reconcile_closed_trades(self) -> List[Dict[str, Any]]:
+    def reconcile_closed_trades(self, candles: Optional[Any] = None) -> List[Dict[str, Any]]:
         """Detect closed or cancelled live trades, log realized outcome + review, and send alerts."""
         try:
             _, _, specs = self.instrument_service.validate_for_strategy(self.cfg.symbol)
@@ -512,6 +512,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
             contract_value=contract_value,
             mode=self.cfg.mode,
             risk_state=self.risk_state,
+            candles=candles,
         )
 
     def manage_open_positions(self, current_price: float) -> Optional[str]:
