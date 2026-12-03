@@ -312,7 +312,9 @@ class AdaptiveStrategyMetaLearner:
                 reason = f"Auto-suspended: {n} trades, BayesExp={bayes_exp:+.3f}R, PF={pf:.2f}"
                 meta_weight = 0.0
             else:
-                meta_weight = _clamp(mod.default_prior_weight + bayes_exp, 0.40, 1.50)
+                # Avoid double-penalizing small early samples (<5 trades) into an unintended quality lockout
+                weight_floor = 0.92 if n < self.SUSPEND_MIN_TRADES else 0.40
+                meta_weight = _clamp(mod.default_prior_weight + bayes_exp, weight_floor, 1.50)
 
             self.state.strategy_stats[name] = asdict(
                 StrategyPerformanceStats(

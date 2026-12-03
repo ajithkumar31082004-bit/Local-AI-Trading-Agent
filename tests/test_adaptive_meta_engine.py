@@ -112,6 +112,8 @@ def test_meta_learner_drawdown_raises_quality_floor_and_syncs_journal(tmp_path):
     state = learner.sync_from_journal(journal=tj)
 
     assert state.strategy_stats["TREND_FOLLOWING"]["trades_seen"] == 3
+    # Small early sample (<5 trades) must retain weight floor >= 0.92 so 0.80+ setups are not locked out
+    assert state.strategy_stats["TREND_FOLLOWING"]["meta_weight"] >= 0.92
     # 3 consecutive -1R losses (-3R <= -2R) must tighten dynamic quality floor
     assert state.adapted_params["min_signal_quality_score"] == pytest.approx(0.73, abs=1e-6)
 

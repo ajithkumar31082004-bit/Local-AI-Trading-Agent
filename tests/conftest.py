@@ -14,6 +14,13 @@ os.environ["ORB_MAX_RISK_PCT"] = "0.5"
 os.environ["ORB_MAX_TRADES_PER_DAY"] = "1"
 os.environ["MAX_TRADES_PER_DAY"] = "1"
 os.environ["ALERT_EMAIL_ENABLED"] = "false"
+os.environ["ORB_FEE_PCT_PER_SIDE"] = "0.01"
+os.environ["ORB_SPREAD_PCT_ROUND_TRIP"] = "0.02"
+os.environ["ORB_SLIPPAGE_PCT_ROUND_TRIP"] = "0.02"
+os.environ["ORB_LEVERAGE"] = "2.0"
+os.environ["ORB_MAX_MARGIN_PCT_EQUITY"] = "10.0"
+os.environ["ORB_TARGET_R"] = "2.0"
+os.environ["MIN_SIGNAL_QUALITY_SCORE"] = "0.65"
 
 import config.orb_settings
 config.orb_settings.settings = config.orb_settings.ORBSettings(
@@ -47,6 +54,13 @@ def isolate_test_governance_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("ORB_MAX_TRADES_PER_DAY", "1")
     monkeypatch.setenv("MAX_TRADES_PER_DAY", "1")
     monkeypatch.setenv("ALERT_EMAIL_ENABLED", "false")
+    monkeypatch.setenv("ORB_FEE_PCT_PER_SIDE", "0.01")
+    monkeypatch.setenv("ORB_SPREAD_PCT_ROUND_TRIP", "0.02")
+    monkeypatch.setenv("ORB_SLIPPAGE_PCT_ROUND_TRIP", "0.02")
+    monkeypatch.setenv("ORB_LEVERAGE", "2.0")
+    monkeypatch.setenv("ORB_MAX_MARGIN_PCT_EQUITY", "10.0")
+    monkeypatch.setenv("ORB_TARGET_R", "2.0")
+    monkeypatch.setenv("MIN_SIGNAL_QUALITY_SCORE", "0.65")
     monkeypatch.delenv("ALERT_EMAIL_FROM", raising=False)
     monkeypatch.delenv("ALERT_EMAIL_TO", raising=False)
     monkeypatch.delenv("SMTP_USERNAME", raising=False)
