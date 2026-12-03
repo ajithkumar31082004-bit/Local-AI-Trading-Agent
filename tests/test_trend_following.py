@@ -67,6 +67,10 @@ def test_trend_following_confirmed_short_signal():
     assert sig.entry == df["Close"].iloc[-1]
     assert sig.sl > sig.entry
     assert sig.tp < sig.entry
+    # Stop-loss must anchor beyond 15m EMA20 to avoid premature 15m pullback sweeps
+    df_15m = resample_to_15m(df)
+    ema20_15m = float(df_15m["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
+    assert sig.sl > ema20_15m
     assert sig.r_multiple >= 2.0
     assert sig.diagnostic_code == "SIGNAL_CONFIRMED"
     assert sig.checklist["trend_15m_aligned"] is True

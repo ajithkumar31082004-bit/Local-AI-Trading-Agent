@@ -245,10 +245,10 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
             return _no_trade(f"NO TRADE: continuation volume ({curr_vol:,.0f}) below 80% of average ({vol_avg:,.0f}).", "VOLUME_BELOW_THRESHOLD")
         checklist["volume_confirmed"] = True
 
-        # Stop loss: Swing high of recent 5 bars + buffer, enforcing minimum stop distance
+        # Stop loss: beyond recent 5-bar swing and 15m EMA20 support/resistance buffer
         recent_high = float(df_5m_ind["High"].iloc[-5:].max())
         min_stop_dist = getattr(cfg, "min_stop_distance_atr", 1.0) * curr_atr
-        stop_loss = max(recent_high + (0.5 * curr_atr), curr_close + min_stop_dist)
+        stop_loss = max(recent_high + (0.5 * curr_atr), curr_close + min_stop_dist, ema20_15m + (0.25 * curr_atr))
 
     else:  # LONG
         pulled_back = any(float(row["Low"]) <= (float(row["EMA20"]) + tolerance) for _, row in recent_bars.iterrows())
@@ -278,7 +278,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
 
         recent_low = float(df_5m_ind["Low"].iloc[-5:].min())
         min_stop_dist = getattr(cfg, "min_stop_distance_atr", 1.0) * curr_atr
-        stop_loss = min(recent_low - (0.5 * curr_atr), curr_close - min_stop_dist)
+        stop_loss = min(recent_low - (0.5 * curr_atr), curr_close - min_stop_dist, ema20_15m - (0.25 * curr_atr))
 
     # 6a. Trading Friction Tolerance Check
     per_lot_risk, fee_cost, spread_slip_cost = estimate_lot_risk(curr_close, stop_loss, cfg)
