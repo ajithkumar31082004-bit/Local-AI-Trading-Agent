@@ -215,6 +215,21 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     # 6. Pullback and Continuation Confirmation
     recent_bars = df_5m_ind.iloc[-5:-1]
     tolerance = 0.5 * curr_atr
+    total_range = max(curr_high - curr_low, 1e-6)
+    body = max(abs(curr_close - curr_open), 1e-6)
+
+    def _has_continuation_candle(side: str) -> bool:
+        if side == "SHORT":
+            directional_close = (curr_close < curr_open) and (curr_close < curr_ema20)
+            wick = curr_high - max(curr_open, curr_close)
+            close_pos = (curr_close - curr_low) / total_range
+        else:
+            directional_close = (curr_close > curr_open) and (curr_close > curr_ema20)
+            wick = min(curr_open, curr_close) - curr_low
+            close_pos = (curr_high - curr_close) / total_range
+        has_wick = (wick >= 0.25 * total_range) or (wick >= 0.5 * body)
+        has_strong_body = (body >= 0.55 * total_range) and (close_pos <= 0.25)
+        return directional_close and (close_pos <= 0.45) and (has_wick or has_strong_body)
 
     if macro_trend == "SHORT":
         # Pullback: In the last 4 bars, did high rally back toward or above EMA20?
@@ -223,21 +238,8 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
             return _no_trade("NO TRADE: waiting for bearish rally pullback toward 5m EMA20.", "NO_PULLBACK_DETECTED")
         checklist["pullback_confirmed"] = True
 
-        # Continuation Rejection Candle: Multi-factor rejection check
-        # Must have:
-        # 1. Bearish close: close < open and close < EMA20
-        # 2. Upper rejection wick: upper wick >= 25% of total candle range or >= 50% of candle body
-        # 3. Directional close: close must settle in the lower 45% of the candle's total high-low range
-        total_range = max(curr_high - curr_low, 1e-6)
-        close_position = (curr_close - curr_low) / total_range
-        is_bearish_rejection = (curr_close < curr_open) and (curr_close < curr_ema20)
-        upper_wick = curr_high - max(curr_open, curr_close)
-        body = max(abs(curr_close - curr_open), 1e-6)
-        has_rejection_wick = (upper_wick >= 0.25 * total_range) or (upper_wick >= 0.5 * body)
-        closes_in_lower_portion = close_position <= 0.45
-
-        if not (is_bearish_rejection and has_rejection_wick and closes_in_lower_portion):
-            return _no_trade("NO TRADE: waiting for confirmed bearish rejection candle closing in lower 45% of range below 5m EMA20.", "REJECTION_NOT_CONFIRMED")
+        if not _has_continuation_candle("SHORT"):
+            return _no_trade("NO TRADE: waiting for confirmed bearish rejection or momentum candle closing in lower range below 5m EMA20.", "REJECTION_NOT_CONFIRMED")
         checklist["continuation_candle"] = True
 
         # Volume Confirmation: Current bar volume >= 0.8 * 20-bar average
@@ -256,20 +258,8 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
             return _no_trade("NO TRADE: waiting for bullish dip pullback toward 5m EMA20.", "NO_PULLBACK_DETECTED")
         checklist["pullback_confirmed"] = True
 
-        # Bullish Rejection Candle:
-        # 1. Bullish close: close > open and close > EMA20
-        # 2. Lower rejection wick: lower wick >= 25% of total candle range or >= 50% of candle body
-        # 3. Directional close: close must settle in the upper 45% of the candle's total high-low range
-        total_range = max(curr_high - curr_low, 1e-6)
-        close_position = (curr_high - curr_close) / total_range
-        is_bullish_rejection = (curr_close > curr_open) and (curr_close > curr_ema20)
-        lower_wick = min(curr_open, curr_close) - curr_low
-        body = max(abs(curr_close - curr_open), 1e-6)
-        has_rejection_wick = (lower_wick >= 0.25 * total_range) or (lower_wick >= 0.5 * body)
-        closes_in_upper_portion = close_position <= 0.45
-
-        if not (is_bullish_rejection and has_rejection_wick and closes_in_upper_portion):
-            return _no_trade("NO TRADE: waiting for confirmed bullish rejection candle closing in upper 45% of range above 5m EMA20.", "REJECTION_NOT_CONFIRMED")
+        if not _has_continuation_candle("LONG"):
+            return _no_trade("NO TRADE: waiting for confirmed bullish rejection or momentum candle closing in upper range above 5m EMA20.", "REJECTION_NOT_CONFIRMED")
         checklist["continuation_candle"] = True
 
         if curr_vol < (0.8 * vol_avg):

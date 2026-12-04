@@ -237,3 +237,28 @@ def test_minimum_stop_distance_enforced():
         # ATR on this synthetic series is ~4.0, so stop_dist should be >= 2.5 * ATR
         assert stop_dist >= 10.0
 
+
+def test_trend_following_confirms_strong_body_momentum_bounce_and_rejects_weak_doji():
+    """Verify strong directional body bounces off 5m EMA20 confirm even without a 25% wick, while weak bodies still fail."""
+    cfg = make_cfg(session_start="09:00", session_end="23:30")
+    df_mom = create_synthetic_bullish_continuation_df()
+    # Replace final bar with a strong bullish body opening near low (<10% lower wick, >=55% body, closing near high)
+    last_close = float(df_mom["Close"].iloc[-1])
+    last_open = float(df_mom["Open"].iloc[-1])
+    df_mom.iloc[-1, df_mom.columns.get_loc("Low")] = last_open - 0.1
+    df_mom.iloc[-1, df_mom.columns.get_loc("High")] = last_close + 0.2
+    sig_mom = evaluate_trend_following(df_mom, cfg)
+    assert sig_mom.direction == "LONG"
+    assert sig_mom.diagnostic_code == "SIGNAL_CONFIRMED"
+
+    # Weak small-body candle with almost no lower wick closing mid-range must still reject
+    df_weak = df_mom.copy()
+    mid = (last_open + last_close) / 2.0
+    df_weak.iloc[-1, df_weak.columns.get_loc("Open")] = mid
+    df_weak.iloc[-1, df_weak.columns.get_loc("Close")] = mid + 0.3
+    df_weak.iloc[-1, df_weak.columns.get_loc("Low")] = mid - 0.1
+    df_weak.iloc[-1, df_weak.columns.get_loc("High")] = mid + 3.0
+    sig_weak = evaluate_trend_following(df_weak, cfg)
+    assert sig_weak.direction == "NO TRADE"
+    assert sig_weak.diagnostic_code == "REJECTION_NOT_CONFIRMED"
+
