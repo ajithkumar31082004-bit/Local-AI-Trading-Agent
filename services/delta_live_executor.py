@@ -513,6 +513,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
             mode=self.cfg.mode,
             risk_state=self.risk_state,
             candles=candles,
+            cfg=self.cfg,
         )
 
     def manage_open_positions(self, current_price: float) -> Optional[str]:
@@ -556,19 +557,35 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                     continue
 
                 open_orders = ord_res.get("result", [])
-                
-                # Identify stop order associated with this position
-                stop_order = None
+
+                # Identify the protective stop-loss order (never pick take_profit_order)
+                expected_side = "sell" if size > 0 else "buy"
+                sl_candidates = []
                 for ord_item in open_orders:
+                    if ord_item.get("side") != expected_side:
+                        continue
+                    stop_type = str(ord_item.get("stop_order_type") or "").lower()
+                    if stop_type == "take_profit_order":
+                        continue
                     is_stop = (
-                        ord_item.get("stop_price") is not None
+                        stop_type == "stop_loss_order"
+                        or ord_item.get("stop_price") is not None
                         or ord_item.get("bracket_stop_loss_price") is not None
                         or ord_item.get("order_type") in ("stop_order", "stop_limit_order")
                     )
-                    expected_side = "sell" if size > 0 else "buy"
-                    if is_stop and ord_item.get("side") == expected_side:
-                        stop_order = ord_item
-                        break
+                    if is_stop:
+                        sl_candidates.append(ord_item)
+
+                stop_order = None
+                explicit_sl = [o for o in sl_candidates if str(o.get("stop_order_type") or "").lower() == "stop_loss_order"]
+                if explicit_sl:
+                    stop_order = explicit_sl[0]
+                elif sl_candidates:
+                    # SL is always strictly below TP on LONG and strictly above TP on SHORT
+                    stop_order = (min if size > 0 else max)(
+                        sl_candidates,
+                        key=lambda o: float(o.get("stop_price") or o.get("limit_price") or 0.0),
+                    )
 
                 if not stop_order:
                     continue
@@ -579,122 +596,82 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                     continue
 
                 if pos_key not in self._position_initial_sl:
-                    self._position_initial_sl[pos_key] = current_sl
+                    seeded_sl = current_sl
+                    try:
+                        expected_dir = "LONG" if size > 0 else "SHORT"
+                        for open_t in self.trade_journal.get_open_trades(symbol=self.cfg.symbol, mode=self.cfg.mode):
+                            if str(open_t.get("direction") or "").upper() == expected_dir and open_t.get("stop_loss"):
+                                cand_init_sl = float(open_t["stop_loss"])
+                                if (size > 0 and cand_init_sl < entry_price) or (size < 0 and cand_init_sl > entry_price):
+                                    seeded_sl = cand_init_sl
+                                    break
+                    except Exception:
+                        pass
+                    self._position_initial_sl[pos_key] = seeded_sl
                 initial_sl = self._position_initial_sl[pos_key]
 
-                # LONG Position Evaluation
-                if size > 0:
-                    risk_dist = entry_price - initial_sl
-                    if risk_dist <= 0:
-                        risk_dist = max(entry_price - current_sl, 1.0)
-                    excursion = current_price - entry_price
-                    r_achieved = excursion / risk_dist
-                    is_stagnant_in_profit = (age_minutes >= 45.0 and r_achieved >= 0.20)
+                side_label = "LONG" if size > 0 else "SHORT"
+                sign = 1.0 if size > 0 else -1.0
+                risk_dist = sign * (entry_price - initial_sl)
+                if risk_dist <= 0:
+                    risk_dist = max(sign * (entry_price - current_sl), 1.0)
+                excursion = sign * (current_price - entry_price)
+                r_achieved = excursion / risk_dist
+                is_stagnant_in_profit = (age_minutes >= 45.0 and r_achieved >= 0.20)
 
-                    target_sl = None
-                    target_stage = 0
-                    stage_desc = ""
+                target_sl = None
+                target_stage = 0
+                stage_desc = ""
 
-                    if r_achieved >= 1.8 and current_stage < 4:
-                        target_sl = round(entry_price + (1.30 * risk_dist), 2)
-                        target_stage = 4
-                        stage_desc = f"Ratcheted LONG Stop-Loss to Lock +1.30R Profit (${target_sl:.2f})"
-                    elif r_achieved >= 1.4 and current_stage < 3:
-                        target_sl = round(entry_price + (0.90 * risk_dist), 2)
-                        target_stage = 3
-                        stage_desc = f"Ratcheted LONG Stop-Loss to Lock +0.90R Profit (${target_sl:.2f})"
-                    elif r_achieved >= 1.0 and current_stage < 2:
-                        target_sl = round(entry_price + (0.40 * risk_dist), 2)
-                        target_stage = 2
-                        stage_desc = f"Ratcheted LONG Stop-Loss to Lock +0.40R Profit (${target_sl:.2f})"
-                    elif (r_achieved >= be_trigger_r or is_stagnant_in_profit) and current_stage < 1:
-                        target_sl = round(entry_price + 0.10, 2)
-                        target_stage = 1
-                        stage_desc = f"Ratcheted LONG Stop-Loss to Breakeven (${target_sl:.2f})"
+                if r_achieved >= 1.8 and current_stage < 4:
+                    target_sl = round(entry_price + sign * (1.30 * risk_dist), 2)
+                    target_stage = 4
+                    stage_desc = f"Ratcheted {side_label} Stop-Loss to Lock +1.30R Profit (${target_sl:.2f})"
+                elif r_achieved >= 1.4 and current_stage < 3:
+                    target_sl = round(entry_price + sign * (0.90 * risk_dist), 2)
+                    target_stage = 3
+                    stage_desc = f"Ratcheted {side_label} Stop-Loss to Lock +0.90R Profit (${target_sl:.2f})"
+                elif r_achieved >= 1.0 and current_stage < 2:
+                    target_sl = round(entry_price + sign * (0.40 * risk_dist), 2)
+                    target_stage = 2
+                    stage_desc = f"Ratcheted {side_label} Stop-Loss to Lock +0.40R Profit (${target_sl:.2f})"
+                elif (r_achieved >= be_trigger_r or is_stagnant_in_profit) and current_stage < 1:
+                    target_sl = round(entry_price + sign * 0.10, 2)
+                    target_stage = 1
+                    stage_desc = f"Ratcheted {side_label} Stop-Loss to Breakeven (${target_sl:.2f})"
 
-                    if target_sl is not None and (target_sl > current_sl + 0.05 or current_stage < target_stage):
-                        new_limit = round(target_sl - 0.05, 2)
-                        chg_res = self.client.change_order(
-                            order_id=stop_id,
-                            product_id=self.cfg.product_id,
-                            stop_price=target_sl,
-                            limit_price=new_limit,
-                        )
-                        if chg_res.get("success"):
-                            self._position_stage[pos_key] = target_stage
-                            self._ratcheted_positions.add(pos_key)
-                            msg = f"Multi-Stage Exit: {stage_desc} at +{r_achieved:.2f}R excursion!"
-                            logger.info(msg)
-                            try:
-                                send_telegram_alert(
-                                    f"🛡️ <b>STOP RATCHET ACTIVATED</b>\n\n"
-                                    f"• <b>Symbol:</b> {self.cfg.symbol}\n"
-                                    f"• <b>Side:</b> LONG\n"
-                                    f"• <b>Entry:</b> ${entry_price:.2f}\n"
-                                    f"• <b>New Stop:</b> ${target_sl:.2f}\n"
-                                    f"• <b>Excursion:</b> +{r_achieved:.2f}R\n"
-                                    f"• <b>Protection Stage:</b> {target_stage}/4"
-                                )
-                            except Exception:
-                                pass
-                            return msg
-
-                # SHORT Position Evaluation
-                elif size < 0:
-                    risk_dist = initial_sl - entry_price
-                    if risk_dist <= 0:
-                        risk_dist = max(current_sl - entry_price, 1.0)
-                    excursion = entry_price - current_price
-                    r_achieved = excursion / risk_dist
-                    is_stagnant_in_profit = (age_minutes >= 45.0 and r_achieved >= 0.20)
-
-                    target_sl = None
-                    target_stage = 0
-                    stage_desc = ""
-
-                    if r_achieved >= 1.8 and current_stage < 4:
-                        target_sl = round(entry_price - (1.30 * risk_dist), 2)
-                        target_stage = 4
-                        stage_desc = f"Ratcheted SHORT Stop-Loss to Lock +1.30R Profit (${target_sl:.2f})"
-                    elif r_achieved >= 1.4 and current_stage < 3:
-                        target_sl = round(entry_price - (0.90 * risk_dist), 2)
-                        target_stage = 3
-                        stage_desc = f"Ratcheted SHORT Stop-Loss to Lock +0.90R Profit (${target_sl:.2f})"
-                    elif r_achieved >= 1.0 and current_stage < 2:
-                        target_sl = round(entry_price - (0.40 * risk_dist), 2)
-                        target_stage = 2
-                        stage_desc = f"Ratcheted SHORT Stop-Loss to Lock +0.40R Profit (${target_sl:.2f})"
-                    elif (r_achieved >= be_trigger_r or is_stagnant_in_profit) and current_stage < 1:
-                        target_sl = round(entry_price - 0.10, 2)
-                        target_stage = 1
-                        stage_desc = f"Ratcheted SHORT Stop-Loss to Breakeven (${target_sl:.2f})"
-
-                    if target_sl is not None and (target_sl < current_sl - 0.05 or current_stage < target_stage):
-                        new_limit = round(target_sl + 0.05, 2)
-                        chg_res = self.client.change_order(
-                            order_id=stop_id,
-                            product_id=self.cfg.product_id,
-                            stop_price=target_sl,
-                            limit_price=new_limit,
-                        )
-                        if chg_res.get("success"):
-                            self._position_stage[pos_key] = target_stage
-                            self._ratcheted_positions.add(pos_key)
-                            msg = f"Multi-Stage Exit: {stage_desc} at +{r_achieved:.2f}R excursion!"
-                            logger.info(msg)
-                            try:
-                                send_telegram_alert(
-                                    f"🛡️ <b>STOP RATCHET ACTIVATED</b>\n\n"
-                                    f"• <b>Symbol:</b> {self.cfg.symbol}\n"
-                                    f"• <b>Side:</b> SHORT\n"
-                                    f"• <b>Entry:</b> ${entry_price:.2f}\n"
-                                    f"• <b>New Stop:</b> ${target_sl:.2f}\n"
-                                    f"• <b>Excursion:</b> +{r_achieved:.2f}R\n"
-                                    f"• <b>Protection Stage:</b> {target_stage}/4"
-                                )
-                            except Exception:
-                                pass
-                            return msg
+                sl_tightened = (target_sl > current_sl + 0.05) if size > 0 else (target_sl < current_sl - 0.05) if target_sl is not None else False
+                if target_sl is not None and (sl_tightened or current_stage < target_stage):
+                    is_limit_stop = str(stop_order.get("order_type") or "").lower() in ("stop_limit_order", "limit_order")
+                    new_limit = round(target_sl - sign * 0.05, 2) if is_limit_stop else None
+                    chg_res = self.client.change_order(
+                        order_id=stop_id,
+                        product_id=self.cfg.product_id,
+                        stop_price=target_sl,
+                        limit_price=new_limit,
+                    )
+                    if chg_res.get("success"):
+                        self._position_stage[pos_key] = target_stage
+                        self._ratcheted_positions.add(pos_key)
+                        msg = f"Multi-Stage Exit: {stage_desc} at +{r_achieved:.2f}R excursion!"
+                        logger.info(msg)
+                        try:
+                            send_telegram_alert(
+                                f"🛡️ <b>STOP RATCHET ACTIVATED</b>\n\n"
+                                f"• <b>Symbol:</b> {self.cfg.symbol}\n"
+                                f"• <b>Side:</b> {side_label}\n"
+                                f"• <b>Entry:</b> ${entry_price:.2f}\n"
+                                f"• <b>New Stop:</b> ${target_sl:.2f}\n"
+                                f"• <b>Excursion:</b> +{r_achieved:.2f}R\n"
+                                f"• <b>Protection Stage:</b> {target_stage}/4"
+                            )
+                        except Exception:
+                            pass
+                        return msg
+                    logger.warning(
+                        "Failed to ratchet %s stop order %s to %.2f: %s",
+                        side_label, stop_id, target_sl, chg_res.get("error", chg_res),
+                    )
 
         except Exception as exc:
             logger.warning("Error during open position management: %s", exc)

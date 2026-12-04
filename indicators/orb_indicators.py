@@ -208,7 +208,7 @@ def resample_to_15m(df_5m: pd.DataFrame) -> pd.DataFrame:
     grouped = df_5m.resample("15min", closed="left", label="left")
     counts = grouped["Close"].count()
     df_15m = grouped.agg(ohlc).dropna()
-    df_15m = df_15m[counts == 3]
+    df_15m = df_15m[counts.reindex(df_15m.index, fill_value=0) == 3]
     return df_15m
 
 

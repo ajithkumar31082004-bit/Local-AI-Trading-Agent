@@ -711,3 +711,77 @@ def test_simulated_alert_trade_reconciliation_and_why_gain_loss_logs(tmp_path, m
 
     jsonl_events = [json.loads(line) for line in tj.trade_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [e["event"] for e in jsonl_events] == ["TRADE_ENTRY", "TRADE_CLOSED", "TRADE_ENTRY", "TRADE_CLOSED"]
+
+
+def test_extract_trade_context_captures_5m_atr_and_vol_ratio_and_completed_15m():
+    df = _sample_5m_frame(bars=500)
+    # Trim last bar to :00 so trailing 15m bucket has only 1 incomplete 5m bar
+    while df.index[-1].minute % 15 != 0:
+        df = df.iloc[:-1]
+    sig = Signal(
+        direction="LONG",
+        entry=float(df["Close"].iloc[-1]),
+        sl=float(df["Close"].iloc[-1]) - 10.0,
+        tp=float(df["Close"].iloc[-1]) + 22.0,
+        r_multiple=2.0,
+        reason="Test trend signal",
+        strategy_name="TREND_FOLLOWING",
+        quality_score=0.9,
+        checklist={"trend_15m_aligned": True},
+        timestamp=str(df.index[-1]),
+    )
+    ctx = extract_trade_context(df, sig)
+    snap = ctx["indicator_snapshot"]
+    assert snap.get("atr_5m") is not None and snap["atr_5m"] > 0
+    assert snap.get("volume_ratio_5m") is not None and snap["volume_ratio_5m"] > 0
+    assert snap.get("close_15m") is not None
+
+
+def test_reconcile_simulated_alert_trades_supports_multi_stage_exits(tmp_path, monkeypatch):
+    from services.trade_review_service import reconcile_simulated_alert_trades
+    from risk.position_sizing import DailyRiskState
+
+    monkeypatch.setenv("ALERT_EMAIL_ENABLED", "false")
+    cfg = ORBSettings(
+        mode="ALERT_ONLY",
+        enable_multi_stage_exits=True,
+        breakeven_trigger_r=0.8,
+        state_path=tmp_path / "risk.json",
+        journal_path=tmp_path / "journal.sqlite3",
+    )
+    tj = TradeAnalysisJournal(path=cfg.journal_path)
+    rs = DailyRiskState(path=cfg.state_path, cfg=cfg)
+    t0 = datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc)
+    tj.record_trade_entry(
+        client_order_id="ALERT_RATCHET_1",
+        candle_timestamp=t0.isoformat(),
+        entry_timestamp=t0.isoformat(),
+        mode="ALERT_ONLY",
+        symbol="XAUTUSD",
+        strategy_name="TREND_FOLLOWING",
+        direction="LONG",
+        entry_price=3600.0,
+        actual_entry_price=3600.0,
+        stop_loss=3590.0,
+        take_profit=3625.0,
+        expected_r=2.0,
+        lots=1,
+        risk_usd=0.011,
+        account_equity_entry=5.51,
+    )
+    # Bar 1 spikes +1.1R -> moves SL to +0.40R (3604.0); Bar 2 retraces through 3604.0
+    bars = pd.DataFrame(
+        {
+            "Open": [3600.0, 3602.0, 3610.0],
+            "High": [3601.0, 3612.0, 3610.0],
+            "Low": [3599.0, 3599.0, 3603.0],
+            "Close": [3600.5, 3611.0, 3603.5],
+            "Volume": [1000.0, 1400.0, 1200.0],
+        },
+        index=pd.DatetimeIndex([t0, t0 + timedelta(minutes=5), t0 + timedelta(minutes=10)], tz="UTC"),
+    )
+    closed = reconcile_simulated_alert_trades(bars, journal=tj, cfg=cfg, mode="ALERT_ONLY", risk_state=rs, send_notifications=False)
+    assert len(closed) == 1
+    assert closed[0]["exit_reason"] == "TRAILING_SL"
+    assert closed[0]["exit_price"] == pytest.approx(3604.0)
+    assert closed[0]["outcome_label"] == "WIN"

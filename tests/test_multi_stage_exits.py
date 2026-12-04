@@ -366,3 +366,81 @@ def test_backtest_multi_stage_ratchet_parity_and_no_intrabar_lookahead():
     assert t["gross_pnl"] > 0
 
 
+def test_live_executor_skips_take_profit_order_and_omits_limit_for_stop_market(tmp_path):
+    """Delta bracket responses list take_profit_order before stop_loss_order (market_order).
+    Ensure manage_open_positions modifies only the stop_loss_order without passing limit_price.
+    """
+    from unittest.mock import MagicMock
+    from services.delta_live_executor import DeltaLiveExecutor
+    from journal.trade_analysis import TradeAnalysisJournal
+
+    cfg = ORBSettings(
+        symbol="XAUTUSD",
+        mode="LIVE",
+        live_trading_enabled=True,
+        live_trading_acknowledged="YES",
+        enable_multi_stage_exits=True,
+        breakeven_trigger_r=0.8,
+        state_path=tmp_path / "live_state.json",
+        journal_path=tmp_path / "journal.sqlite3",
+    )
+    tj = TradeAnalysisJournal(path=cfg.journal_path)
+    tj.record_trade_entry(
+        client_order_id="ORB_TEST_TP_FIRST",
+        candle_timestamp="2026-12-02T01:40:00+00:00",
+        entry_timestamp="2026-12-02T01:40:05+00:00",
+        mode="LIVE",
+        symbol="XAUTUSD",
+        strategy_name="TREND_FOLLOWING",
+        direction="SHORT",
+        entry_price=3586.08,
+        actual_entry_price=3586.08,
+        stop_loss=3596.01,
+        take_profit=3559.76,
+        expected_r=2.0,
+        lots=1,
+    )
+
+    mock_client = MagicMock()
+    mock_client.change_order.return_value = {"success": True}
+    mock_account = MagicMock()
+    mock_account._fetch_open_positions.return_value = {
+        "success": True,
+        "result": [{"product_id": 131253, "size": -1, "entry_price": "3586.08"}],
+    }
+    mock_account._fetch_open_orders.return_value = {
+        "success": True,
+        "result": [
+            {
+                "id": 1734171129,
+                "product_id": 131253,
+                "side": "buy",
+                "order_type": "limit_order",
+                "stop_order_type": "take_profit_order",
+                "stop_price": "3559.76",
+                "limit_price": "3559.76",
+                "reduce_only": True,
+            },
+            {
+                "id": 1734171128,
+                "product_id": 131253,
+                "side": "buy",
+                "order_type": "market_order",
+                "stop_order_type": "stop_loss_order",
+                "stop_price": "3596.01",
+                "limit_price": "3953.25",
+                "reduce_only": True,
+            },
+        ],
+    }
+
+    executor = DeltaLiveExecutor(cfg=cfg, client=mock_client, account_service=mock_account, trade_journal=tj)
+    msg = executor.manage_open_positions(current_price=3576.0)
+    assert msg is not None
+    assert "Ratcheted SHORT Stop-Loss to Lock +0.40R Profit" in msg
+    call_kwargs = mock_client.change_order.call_args[1]
+    assert call_kwargs["order_id"] == "1734171128"
+    assert call_kwargs["limit_price"] is None
+    assert call_kwargs["stop_price"] < 3586.08
+
+

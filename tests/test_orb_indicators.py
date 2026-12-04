@@ -91,3 +91,27 @@ def test_add_orb_indicators_enriches_dataframe():
     assert "EMA20_Slope" in res.columns
     assert "VolumeAvg20Prior" in res.columns
     assert "ATR" in res.columns
+
+
+def test_resample_to_15m_handles_gaps_without_warnings():
+    import warnings
+    from indicators.orb_indicators import resample_to_15m
+
+    idx = pd.DatetimeIndex([
+        "2026-01-01 09:00", "2026-01-01 09:05", "2026-01-01 09:10",
+        # Skip 09:15 bucket entirely so resample().dropna() index differs from counts index
+        "2026-01-01 09:30", "2026-01-01 09:35", "2026-01-01 09:40",
+        "2026-01-01 09:45",  # incomplete bucket (<3 bars)
+    ], tz="UTC")
+    df = pd.DataFrame({
+        "Open": [100.0] * len(idx),
+        "High": [101.0] * len(idx),
+        "Low": [99.0] * len(idx),
+        "Close": [100.5] * len(idx),
+        "Volume": [50.0] * len(idx),
+    }, index=idx)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = resample_to_15m(df)
+    assert not any(issubclass(w.category, UserWarning) for w in caught)
+    assert len(out) == 2

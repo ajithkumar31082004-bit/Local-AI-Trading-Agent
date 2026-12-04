@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 
-from indicators.orb_indicators import add_orb_indicators, adx, atr
+from indicators.orb_indicators import add_orb_indicators, adx, atr, resample_to_15m
 from journal.orb_journal import send_email_alert, send_telegram_alert
 from journal.trade_analysis import (
     TradeAnalysisJournal,
@@ -36,23 +36,19 @@ def extract_trade_context(
             src = frame.tail(1500).copy()
             prep = add_orb_indicators(src.tail(300).copy())
             last = prep.iloc[-1]
-            vol_avg = float(last.get("VOL_AVG") or 0.0)
+            vol_avg = float(last.get("VolumeAvg20Prior") or last.get("VOL_AVG") or 0.0)
             vol = float(last.get("Volume") or 0.0)
             snapshot["close_5m"] = round(float(last["Close"]), 4)
             if pd.notna(last.get("EMA20")):
                 snapshot["ema20_5m"] = round(float(last["EMA20"]), 4)
-            if pd.notna(last.get("ATR14")):
-                snapshot["atr_5m"] = round(float(last["ATR14"]), 4)
+            atr_5m_val = last.get("ATR") if pd.notna(last.get("ATR")) else last.get("ATR14")
+            if pd.notna(atr_5m_val):
+                snapshot["atr_5m"] = round(float(atr_5m_val), 4)
             if vol_avg > 0:
                 snapshot["volume_ratio_5m"] = round(vol / vol_avg, 3)
 
             if isinstance(src.index, pd.DatetimeIndex):
-                ohlcv_15m = (
-                    src[["Open", "High", "Low", "Close", "Volume"]]
-                    .resample("15min", label="left", closed="left")
-                    .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
-                    .dropna()
-                )
+                ohlcv_15m = resample_to_15m(src[["Open", "High", "Low", "Close", "Volume"]])
                 if len(ohlcv_15m) >= 35:
                     ema20_15 = ohlcv_15m["Close"].ewm(span=20, adjust=False).mean()
                     atr14_15 = atr(ohlcv_15m["High"], ohlcv_15m["Low"], ohlcv_15m["Close"], 14)
@@ -267,6 +263,7 @@ def reconcile_live_trades(
     mode: str = "LIVE",
     risk_state: Any = None,
     candles: Optional[pd.DataFrame] = None,
+    cfg: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Detect closed or cancelled live trades, log gain/loss analysis, and send close emails."""
     open_trades = journal.get_open_trades(symbol=symbol, mode=mode)
@@ -436,9 +433,12 @@ def reconcile_live_trades(
                     pass
             try:
                 from services.adaptive_meta_engine import AdaptiveStrategyMetaLearner
-                AdaptiveStrategyMetaLearner(
-                    state_path=journal.path.parent / "adaptive_meta_state.json",
-                ).sync_from_journal(journal=journal)
+                learner_kwargs: Dict[str, Any] = {
+                    "state_path": journal.path.parent / "adaptive_meta_state.json",
+                }
+                if cfg is not None:
+                    learner_kwargs["cfg"] = cfg
+                AdaptiveStrategyMetaLearner(**learner_kwargs).sync_from_journal(journal=journal)
             except Exception:
                 pass
             summary = journal.summarize_performance(limit=200)
@@ -531,6 +531,11 @@ def reconcile_simulated_alert_trades(
             continue
 
         risk_dist = abs(entry_px - sl_px)
+        active_sl = sl_px
+        current_stage = 0
+        multi_stage = bool(getattr(cfg, "enable_multi_stage_exits", False))
+        be_trigger_r = float(getattr(cfg, "breakeven_trigger_r", 1.0))
+        sign = 1.0 if direction == "LONG" else -1.0
         best_fav = 0.0
         exit_price: Optional[float] = None
         exit_reason: Optional[str] = None
@@ -543,16 +548,16 @@ def reconcile_simulated_alert_trades(
             best_fav = max(best_fav, fav)
 
             if direction == "LONG":
-                hit_sl = lo <= sl_px
+                hit_sl = lo <= active_sl
                 hit_tp = hi >= tp_px
             else:
-                hit_sl = hi >= sl_px
+                hit_sl = hi >= active_sl
                 hit_tp = lo <= tp_px
 
-            # Conservative tie-break: SL checked before TP if both hit in the same candle
+            # Strict causality: check SL/TP against prior active_sl before updating ratchet from this bar
             if hit_sl:
-                exit_price = sl_px
-                exit_reason = "STOP_LOSS"
+                exit_price = active_sl
+                exit_reason = "STOP_LOSS" if current_stage == 0 else ("BREAKEVEN_SL" if current_stage == 1 else "TRAILING_SL")
             elif hit_tp:
                 exit_price = tp_px
                 exit_reason = "TAKE_PROFIT"
@@ -563,6 +568,26 @@ def reconcile_simulated_alert_trades(
                     exit_dt = exit_dt.replace(tzinfo=timezone.utc)
                 exit_ts = (exit_dt or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
                 break
+
+            if multi_stage and risk_dist > 1e-9:
+                r_achieved = fav / risk_dist
+                bar_dt = bar_ts.to_pydatetime() if hasattr(bar_ts, "to_pydatetime") else _parse_iso(str(bar_ts))
+                if bar_dt and bar_dt.tzinfo is None:
+                    bar_dt = bar_dt.replace(tzinfo=timezone.utc)
+                age_minutes = ((bar_dt - start_dt).total_seconds() / 60.0) if bar_dt else 0.0
+                is_stagnant_in_profit = (age_minutes >= 45.0 and r_achieved >= 0.20)
+                if r_achieved >= 1.8 and current_stage < 4:
+                    current_stage = 4
+                    active_sl = round(entry_px + sign * (1.30 * risk_dist), 2)
+                elif r_achieved >= 1.4 and current_stage < 3:
+                    current_stage = 3
+                    active_sl = round(entry_px + sign * (0.90 * risk_dist), 2)
+                elif r_achieved >= 1.0 and current_stage < 2:
+                    current_stage = 2
+                    active_sl = round(entry_px + sign * (0.40 * risk_dist), 2)
+                elif (r_achieved >= be_trigger_r or is_stagnant_in_profit) and current_stage < 1:
+                    current_stage = 1
+                    active_sl = round(entry_px + sign * 0.10, 2)
 
         if exit_price is None or exit_reason is None:
             continue
