@@ -226,6 +226,19 @@ class DeltaLiveExecutor(BaseExecutionEngine):
         aligned_sl = details["aligned_sl"]
         aligned_tp = details["aligned_tp"]
 
+        submit_entry_px = aligned_entry
+        if str(getattr(self.cfg, "live_entry_order_type", "LIMIT")).upper() == "MARKETABLE_LIMIT":
+            slip_pct = max(0.0, float(getattr(self.cfg, "live_entry_slippage_pct", 0.03)))
+            tick = float(specs.tick_size)
+            raw_mkt_limit = aligned_entry * (1.0 + slip_pct / 100.0) if clean_dir == "LONG" else aligned_entry * (1.0 - slip_pct / 100.0)
+            cand_px = self.instrument_service.align_price_to_tick(raw_mkt_limit, specs.tick_size)
+            if clean_dir == "LONG":
+                submit_entry_px = min(cand_px, self.instrument_service.align_price_to_tick(aligned_tp - tick, specs.tick_size))
+                submit_entry_px = max(submit_entry_px, aligned_entry)
+            else:
+                submit_entry_px = max(cand_px, self.instrument_service.align_price_to_tick(aligned_tp + tick, specs.tick_size))
+                submit_entry_px = min(submit_entry_px, aligned_entry)
+
         # Form unique idempotency client_order_id
         ts_hash = hashlib.sha256(str(candle_timestamp).encode("utf-8")).hexdigest()[:8]
         client_order_id = f"ORB_{int(time.time())}_{ts_hash}"
@@ -237,7 +250,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
             symbol=symbol,
             side=side,
             size=risk_dec.lots,
-            limit_price=aligned_entry,
+            limit_price=submit_entry_px,
             stop_loss_price=aligned_sl,
             take_profit_price=aligned_tp,
         )
@@ -250,7 +263,7 @@ class DeltaLiveExecutor(BaseExecutionEngine):
             "size": risk_dec.lots,
             "side": side,
             "order_type": "limit_order",
-            "limit_price": f"{aligned_entry:.2f}",
+            "limit_price": f"{submit_entry_px:.2f}",
             "time_in_force": "gtc",
             "stop_trigger_method": "last_traded_price",
             "bracket_stop_loss_price": f"{aligned_sl:.2f}",

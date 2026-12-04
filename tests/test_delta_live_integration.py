@@ -608,3 +608,77 @@ def test_stale_order_reconciles_if_already_filled_instead_of_expiring(tmp_path, 
     assert updated.filled_size == 2
 
 
+def test_live_executor_marketable_limit_entry_applies_slippage_cushion_safely(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVE_TRADING_ENABLED", "true")
+    cfg = ORBSettings(
+        mode="LIVE",
+        live_trading_enabled=True,
+        live_trading_acknowledged="YES",
+        api_key="real_key",
+        api_secret="real_secret",
+        live_entry_order_type="MARKETABLE_LIMIT",
+        live_entry_slippage_pct=0.05,
+        max_trades_per_day=5,
+        state_path=tmp_path / "risk.json",
+        journal_path=tmp_path / "journal.sqlite3",
+    )
+    rec_svc = DeltaReconciliationService(db_path=tmp_path / "live_orders.sqlite3")
+    executor = DeltaLiveExecutor(cfg=cfg, reconciliation_service=rec_svc)
+
+    specs = DeltaProductSpecs(
+        product_id=131253,
+        symbol="XAUTUSD",
+        description="Tether Gold Token Perpetual",
+        contract_type="perpetual_futures",
+        contract_value=Decimal("0.001"),
+        contract_unit_currency="XAUT",
+        quoting_asset="USD",
+        settling_asset="USD",
+        tick_size=Decimal("0.01"),
+        maker_commission_rate=Decimal("0.0001"),
+        taker_commission_rate=Decimal("0.0001"),
+        initial_margin_rate=Decimal("0.01"),
+        trading_status="operational",
+        state="live",
+        is_tradable=True,
+    )
+    monkeypatch.setattr(executor.instrument_service, "validate_for_strategy", lambda sym: (True, "OK", specs))
+    acc_state = DeltaAccountState(
+        is_valid=True,
+        equity=Decimal("5000.00"),
+        available_margin=Decimal("5000.00"),
+        used_margin=Decimal("0.0"),
+        unrealized_pnl=Decimal("0.0"),
+        currency="USD",
+        last_synced_at=None,
+    )
+    monkeypatch.setattr(executor.account_service, "get_account_state", lambda asset: acc_state)
+
+    sent_payloads = []
+
+    def mock_post(url, data=None, headers=None, timeout=None):
+        sent_payloads.append(json.loads(data))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"success": True, "result": {"id": f"ORD_{len(sent_payloads)}", "state": "filled", "size": 1, "unfilled_size": 0}}
+        return resp
+
+    monkeypatch.setattr(requests, "post", mock_post)
+
+    # LONG at 4000.00 -> +0.05% cushion = 4002.00 (< TP 4025.00)
+    res_l = executor.execute_trade(
+        symbol="XAUTUSD", direction="LONG", entry=4000.0, stop_loss=3990.0, take_profit=4025.0, candle_timestamp="2026-12-04 10:00:00"
+    )
+    assert res_l["success"] is True
+    assert sent_payloads[0]["order_type"] == "limit_order"
+    assert sent_payloads[0]["limit_price"] == "4002.00"
+
+    # SHORT at 4000.00 -> -0.05% cushion = 3998.00 (> TP 3975.00)
+    res_s = executor.execute_trade(
+        symbol="XAUTUSD", direction="SHORT", entry=4000.0, stop_loss=4010.0, take_profit=3975.0, candle_timestamp="2026-12-04 10:05:00"
+    )
+    assert res_s["success"] is True
+    assert sent_payloads[1]["order_type"] == "limit_order"
+    assert sent_payloads[1]["limit_price"] == "3998.00"
+
+

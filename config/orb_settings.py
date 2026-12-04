@@ -95,6 +95,8 @@ class ORBSettings:
     product_id: int = _int("ORB_DELTA_PRODUCT_ID", 131253)
     ws_base_url: str = os.getenv("DELTA_WS_BASE_URL", "wss://socket.india.delta.exchange")
     request_timeout_seconds: int = _int("DELTA_PUBLIC_TIMEOUT_SECONDS", 10)
+    live_entry_order_type: str = os.getenv("LIVE_ENTRY_ORDER_TYPE", "LIMIT").upper()
+    live_entry_slippage_pct: float = _float("LIVE_ENTRY_SLIPPAGE_PCT", 0.03)
     bootstrap_lookback_candles: int = _int("BOOTSTRAP_LOOKBACK_CANDLES", 450)
     min_completed_15m_bars: int = _int("MIN_COMPLETED_15M_BARS", 50)
     min_completed_5m_bars: int = _int("MIN_COMPLETED_5M_BARS", 150)
@@ -152,6 +154,14 @@ def validate_settings(cfg: ORBSettings) -> None:
 
     if cfg.orb_minutes != 15:
         raise ConfigurationError(f"orb_minutes must be exactly 15 for 3x5m ORB strategy, got {cfg.orb_minutes}")
+
+    entry_mode = getattr(cfg, "live_entry_order_type", "LIMIT").upper()
+    if entry_mode not in {"LIMIT", "MARKETABLE_LIMIT"}:
+        raise ConfigurationError(
+            f"Invalid live_entry_order_type: '{entry_mode}'. Supported options are: LIMIT, MARKETABLE_LIMIT."
+        )
+    if getattr(cfg, "live_entry_slippage_pct", 0.03) < 0 or getattr(cfg, "live_entry_slippage_pct", 0.03) > 1.0:
+        raise ConfigurationError("live_entry_slippage_pct must be between 0.0% and 1.0%.")
 
 
 settings = ORBSettings()
