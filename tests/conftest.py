@@ -11,6 +11,7 @@ os.environ["ORB_LIVE_TRADING_ENABLED"] = "false"
 os.environ["LIVE_TRADING_ACKNOWLEDGED"] = "NO"
 os.environ["ORB_LIVE_TRADING_ACKNOWLEDGED"] = "NO"
 os.environ["ORB_MAX_RISK_PCT"] = "0.5"
+os.environ["ORB_DAILY_LOSS_LIMIT_PCT"] = "1.5"
 os.environ["ORB_MAX_TRADES_PER_DAY"] = "1"
 os.environ["MAX_TRADES_PER_DAY"] = "1"
 os.environ["ALERT_EMAIL_ENABLED"] = "false"
@@ -53,6 +54,7 @@ def isolate_test_governance_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("LIVE_TRADING_ACKNOWLEDGED", "NO")
     monkeypatch.setenv("ORB_LIVE_TRADING_ACKNOWLEDGED", "NO")
     monkeypatch.setenv("ORB_MAX_RISK_PCT", "0.5")
+    monkeypatch.setenv("ORB_DAILY_LOSS_LIMIT_PCT", "1.5")
     monkeypatch.setenv("ORB_MAX_TRADES_PER_DAY", "1")
     monkeypatch.setenv("MAX_TRADES_PER_DAY", "1")
     monkeypatch.setenv("ALERT_EMAIL_ENABLED", "false")
