@@ -248,9 +248,37 @@ class AdaptiveStrategyMetaLearner:
         now_iso = datetime.now(timezone.utc).isoformat()
         by_strategy: Dict[str, List[Dict[str, Any]]] = {name: [] for name in self.registry.keys()}
 
+        start_raw = str(getattr(self.cfg, "adaptive_meta_start_at", "") or "").strip()
+        start_dt: Optional[datetime] = None
+        if start_raw:
+            try:
+                start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+                if start_dt.tzinfo is None:
+                    start_dt = start_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                start_dt = None
+
+        def _after_epoch(trade: Dict[str, Any]) -> bool:
+            if start_dt is None:
+                return True
+            ts_str = str(trade.get("exit_timestamp") or trade.get("entry_timestamp") or "").strip()
+            if not ts_str:
+                return False
+            try:
+                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt >= start_dt
+            except ValueError:
+                return ts_str >= start_raw
+
         # Expect trades sorted oldest -> newest when computing sequential exponential weights
         ordered = sorted(
-            [t for t in closed_trades if str(t.get("status", "CLOSED")).upper() == "CLOSED"],
+            [
+                t
+                for t in closed_trades
+                if str(t.get("status", "CLOSED")).upper() == "CLOSED" and _after_epoch(t)
+            ],
             key=lambda x: str(x.get("exit_timestamp") or x.get("entry_timestamp") or x.get("id") or ""),
         )
         for t in ordered:

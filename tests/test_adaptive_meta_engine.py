@@ -276,3 +276,70 @@ def test_cli_meta_retrain_smoke(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "ADAPTIVE META-LEARNER & SELF-RETRAINING REPORT" in out
     assert "HTF_SWING_BREAKOUT" in out
+
+
+def test_meta_learner_respects_adaptive_meta_start_at_epoch_cutoff(tmp_path):
+    """Legacy losses prior to adaptive_meta_start_at must not suspend a strategy after a code upgrade."""
+    t_old = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    t_epoch = datetime(2026, 12, 5, 17, 30, tzinfo=timezone.utc)
+    db = tmp_path / "j_epoch.sqlite3"
+    tj = TradeAnalysisJournal(path=db)
+
+    for i in range(6):
+        cid = f"LEGACY_{i}"
+        ts = (t_old + timedelta(hours=i)).isoformat()
+        tj.record_trade_entry(
+            client_order_id=cid,
+            entry_timestamp=ts,
+            symbol="XAUTUSD",
+            direction="LONG",
+            strategy_name="TREND_FOLLOWING",
+            entry_price=3650.0,
+            stop_loss=3640.0,
+            take_profit=3675.0,
+            risk_usd=0.05,
+        )
+        tj.record_trade_exit(
+            client_order_id=cid,
+            exit_timestamp=(t_old + timedelta(hours=i, minutes=30)).isoformat(),
+            exit_price=3640.0,
+            exit_reason="STOP_LOSS",
+            gross_pnl_usd=-0.05,
+            fees_usd=0.0,
+            net_pnl_usd=-0.05,
+        )
+
+    # One winning post-epoch trade after 17:30 UTC
+    tj.record_trade_entry(
+        client_order_id="NEW_1",
+        entry_timestamp=(t_epoch + timedelta(hours=1)).isoformat(),
+        symbol="XAUTUSD",
+        direction="LONG",
+        strategy_name="TREND_FOLLOWING",
+        entry_price=3750.0,
+        stop_loss=3730.0,
+        take_profit=3795.0,
+        risk_usd=0.05,
+    )
+    tj.record_trade_exit(
+        client_order_id="NEW_1",
+        exit_timestamp=(t_epoch + timedelta(hours=2)).isoformat(),
+        exit_price=3795.0,
+        exit_reason="TAKE_PROFIT",
+        gross_pnl_usd=0.10,
+        fees_usd=0.0,
+        net_pnl_usd=0.10,
+    )
+
+    cfg = ORBSettings(
+        state_path=tmp_path / "risk.json",
+        journal_path=db,
+        adaptive_meta_start_at=t_epoch.isoformat(),
+    )
+    learner = AdaptiveStrategyMetaLearner(cfg=cfg, state_path=tmp_path / "meta_epoch.json")
+    state = learner.sync_from_journal(journal=tj)
+
+    tf_stats = state.strategy_stats["TREND_FOLLOWING"]
+    assert tf_stats["trades_seen"] == 1
+    assert tf_stats["suspended"] is False
+    assert tf_stats["meta_weight"] > 1.0

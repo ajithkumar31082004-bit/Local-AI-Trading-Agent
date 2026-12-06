@@ -97,6 +97,7 @@ class ORBSettings:
     request_timeout_seconds: int = _int("DELTA_PUBLIC_TIMEOUT_SECONDS", 10)
     live_entry_order_type: str = os.getenv("LIVE_ENTRY_ORDER_TYPE", "LIMIT").upper()
     live_entry_slippage_pct: float = _float("LIVE_ENTRY_SLIPPAGE_PCT", 0.03)
+    adaptive_meta_start_at: str = os.getenv("ADAPTIVE_META_START_AT", "").strip()
     bootstrap_lookback_candles: int = _int("BOOTSTRAP_LOOKBACK_CANDLES", 450)
     min_completed_15m_bars: int = _int("MIN_COMPLETED_15M_BARS", 50)
     min_completed_5m_bars: int = _int("MIN_COMPLETED_5M_BARS", 150)

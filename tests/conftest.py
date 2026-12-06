@@ -24,6 +24,7 @@ os.environ["ORB_TARGET_R"] = "2.0"
 os.environ["MIN_SIGNAL_QUALITY_SCORE"] = "0.65"
 os.environ["LIVE_ENTRY_ORDER_TYPE"] = "LIMIT"
 os.environ["LIVE_ENTRY_SLIPPAGE_PCT"] = "0.03"
+os.environ["ADAPTIVE_META_START_AT"] = ""
 
 import config.orb_settings
 config.orb_settings.settings = config.orb_settings.ORBSettings(
@@ -67,6 +68,7 @@ def isolate_test_governance_ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("MIN_SIGNAL_QUALITY_SCORE", "0.65")
     monkeypatch.setenv("LIVE_ENTRY_ORDER_TYPE", "LIMIT")
     monkeypatch.setenv("LIVE_ENTRY_SLIPPAGE_PCT", "0.03")
+    monkeypatch.setenv("ADAPTIVE_META_START_AT", "")
     monkeypatch.delenv("ALERT_EMAIL_FROM", raising=False)
     monkeypatch.delenv("ALERT_EMAIL_TO", raising=False)
     monkeypatch.delenv("SMTP_USERNAME", raising=False)
