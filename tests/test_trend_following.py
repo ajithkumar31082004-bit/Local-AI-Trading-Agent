@@ -262,3 +262,24 @@ def test_trend_following_confirms_strong_body_momentum_bounce_and_rejects_weak_d
     assert sig_weak.direction == "NO TRADE"
     assert sig_weak.diagnostic_code == "REJECTION_NOT_CONFIRMED"
 
+
+def test_skip_weekends_filter_and_target_r_2_5():
+    """Verify skip_weekends blocks Sat/Sun entries while target_r=2.5 scales cost-adjusted reward."""
+    df_sun = create_synthetic_bullish_continuation_df()
+    # Shift timestamps to Sunday 2026-12-06 IST within 12:00-23:30 session
+    sun_idx = pd.date_range("2026-12-06 05:00", periods=len(df_sun), freq="5min", tz="Asia/Kolkata")
+    df_sun = df_sun.copy()
+    df_sun.index = sun_idx
+    assert df_sun.index[-1].weekday() == 6
+
+    cfg_wknd_blocked = make_cfg(session_start="12:00", session_end="23:30", last_entry_time="23:30", no_entry_minutes_after_open=0, skip_weekends=True, target_r=2.5)
+    sig_blocked = evaluate_trend_following(df_sun, cfg_wknd_blocked)
+    assert sig_blocked.direction == "NO TRADE"
+    assert sig_blocked.diagnostic_code == "WEEKEND_FILTER"
+
+    cfg_wknd_allowed = make_cfg(session_start="12:00", session_end="23:30", last_entry_time="23:30", no_entry_minutes_after_open=0, skip_weekends=False, target_r=2.5)
+    sig_allowed = evaluate_trend_following(df_sun, cfg_wknd_allowed)
+    assert sig_allowed.direction == "LONG"
+    assert sig_allowed.r_multiple >= 2.5
+
+

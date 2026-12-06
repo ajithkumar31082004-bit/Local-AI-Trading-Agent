@@ -87,8 +87,15 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     if len(df_5m) < 60:
         return _no_trade("NO TRADE: insufficient candle history for trend and indicator calculation.", "INSUFFICIENT_CANDLES")
 
-    # 2. Check active trading session hours
+    # 2. Check active trading days and session hours
     now = df_5m.index[-1]
+    if getattr(cfg, "skip_weekends", False) and now.weekday() >= 5:
+        return _no_trade(
+            f"NO TRADE: weekend filter active (Mon-Fri only in {cfg.timezone}).",
+            "WEEKEND_FILTER",
+            {"trend_15m_aligned": "WEEKEND_FILTER"},
+        )
+
     start_t = time_of_day.fromisoformat(cfg.session_start)
     end_t = time_of_day.fromisoformat(getattr(cfg, "session_end", "23:30"))
     now_t = now.time()

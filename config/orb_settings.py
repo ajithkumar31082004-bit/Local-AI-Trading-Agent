@@ -36,6 +36,7 @@ class ORBSettings:
     session_end: str = os.getenv("ORB_SESSION_END", "23:30")
     no_entry_minutes_after_open: int = _int("ORB_NO_ENTRY_MINUTES_AFTER_OPEN", 45)
     last_entry_time: str = os.getenv("ORB_LAST_ENTRY_TIME", "22:00")
+    skip_weekends: bool = os.getenv("ORB_SKIP_WEEKENDS", "false").lower() == "true"
     cooldown_bars_after_loss: int = _int("ORB_COOLDOWN_BARS_AFTER_LOSS", 6)
     daily_loss_limit_r: float = _float("ORB_DAILY_LOSS_LIMIT_R", 2.0)
     use_regime_filter: bool = os.getenv("USE_REGIME_FILTER", "false").lower() == "true"
