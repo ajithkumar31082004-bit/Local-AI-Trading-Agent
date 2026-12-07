@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from config.orb_settings import ORBSettings
+from indicators.orb_indicators import resample_to_1h
 from journal.orb_journal import ORBJournal, send_email_alert
 from journal.trade_analysis import TradeAnalysisJournal
 from market_data.delta_exchange import DeltaExchangeClient
@@ -52,6 +53,24 @@ def _sample_5m_frame(bars: int = 800) -> pd.DataFrame:
         },
         index=idx,
     )
+
+
+def test_trade_context_excludes_forming_1h_bucket():
+    """Higher-timeframe diagnostics must ignore a partial current 1h candle."""
+    frame = _sample_5m_frame(800)
+    expected_completed_close = float(resample_to_1h(frame)["Close"].iloc[-1])
+    frame = frame.copy()
+    frame.iloc[-1, frame.columns.get_loc("Close")] = 9999.0
+
+    context = extract_trade_context(
+        frame,
+        Signal("SHORT", 3600.0, 3610.0, 3580.0, 2.0, "test", {}, strategy_name="TREND_FOLLOWING"),
+        strategy_name="TREND_FOLLOWING",
+    )
+
+    snapshot = context["indicator_snapshot"]
+    assert snapshot["close_1h"] == pytest.approx(expected_completed_close)
+    assert snapshot["close_1h"] != pytest.approx(9999.0)
 
 
 def test_send_email_alert_disabled_and_placeholder_guard(monkeypatch):

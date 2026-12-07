@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 
-from indicators.orb_indicators import add_orb_indicators, adx, atr, resample_to_15m
+from indicators.orb_indicators import add_orb_indicators, adx, atr, resample_to_15m, resample_to_1h
 from journal.orb_journal import send_email_alert, send_telegram_alert
 from journal.trade_analysis import (
     TradeAnalysisJournal,
@@ -69,12 +69,9 @@ def extract_trade_context(
                     if ph32 > 0:
                         snapshot["prior_high_32"] = round(ph32, 4)
 
-                ohlcv_1h = (
-                    src[["Open", "High", "Low", "Close", "Volume"]]
-                    .resample("1h", label="left", closed="left")
-                    .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
-                    .dropna()
-                )
+                # Keep the diagnostic aligned with the strategy: exclude the
+                # still-forming 1h bucket from all higher-timeframe values.
+                ohlcv_1h = resample_to_1h(src[["Open", "High", "Low", "Close", "Volume"]])
                 if len(ohlcv_1h) >= 30:
                     ema20_1h = ohlcv_1h["Close"].ewm(span=20, adjust=False).mean()
                     ema50_1h = ohlcv_1h["Close"].ewm(span=50, adjust=False).mean()

@@ -192,7 +192,7 @@ def rolling_swing_levels(high: pd.Series, low: pd.Series, lookback: int = 20) ->
 
 def resample_to_15m(df_5m: pd.DataFrame) -> pd.DataFrame:
     """Resample completed 5m OHLCV bars into strictly completed 15m OHLCV bars.
-    
+
     Excludes any incomplete current 15m bucket with fewer than 3 completed 5m bars
     to strictly eliminate look-ahead and partial-bar bias.
     """
@@ -210,6 +210,28 @@ def resample_to_15m(df_5m: pd.DataFrame) -> pd.DataFrame:
     df_15m = grouped.agg(ohlc).dropna()
     df_15m = df_15m[counts.reindex(df_15m.index, fill_value=0) == 3]
     return df_15m
+
+
+def resample_to_1h(df_5m: pd.DataFrame) -> pd.DataFrame:
+    """Resample completed 5m OHLCV bars into strictly completed 1h bars.
+
+    A complete hourly bar contains exactly twelve 5m candles. Partial current
+    hours are excluded so higher-timeframe filters and trade diagnostics cannot
+    use a still-forming candle.
+    """
+    if df_5m.empty:
+        return pd.DataFrame()
+    ohlc = {
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum",
+    }
+    grouped = df_5m.resample("1h", closed="left", label="left")
+    counts = grouped["Close"].count()
+    df_1h = grouped.agg(ohlc).dropna()
+    return df_1h[counts.reindex(df_1h.index, fill_value=0) == 12]
 
 
 def add_orb_indicators(frame: pd.DataFrame, ema_period: int = 20,

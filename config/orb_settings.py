@@ -40,6 +40,10 @@ class ORBSettings:
     cooldown_bars_after_loss: int = _int("ORB_COOLDOWN_BARS_AFTER_LOSS", 6)
     daily_loss_limit_r: float = _float("ORB_DAILY_LOSS_LIMIT_R", 2.0)
     use_regime_filter: bool = os.getenv("USE_REGIME_FILTER", "false").lower() == "true"
+    # Trend-following entries must agree with the last completed 1h EMA trend.
+    trend_require_1h_alignment: bool = os.getenv("TREND_REQUIRE_1H_ALIGNMENT", "true").lower() == "true"
+    trend_min_completed_1h_bars: int = _int("TREND_MIN_COMPLETED_1H_BARS", 12)
+    trend_1h_lookback_candles: int = _int("TREND_1H_LOOKBACK_CANDLES", 1200)
     min_15m_adx: float = _float("MIN_15M_ADX", 22.0)
     min_ema_separation_atr: float = _float("MIN_EMA_SEPARATION_ATR", 0.3)
     min_stop_distance_atr: float = _float("MIN_STOP_DISTANCE_ATR", 1.0)

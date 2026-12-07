@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 from config.orb_settings import ORBSettings, settings
-from indicators.orb_indicators import add_orb_indicators, ema, atr, adx, resample_to_15m
+from indicators.orb_indicators import add_orb_indicators, ema, atr, adx, resample_to_15m, resample_to_1h
 from strategy.orb_ema_volume import Signal, calculate_cost_adjusted_target
 from risk.position_sizing import estimate_lot_risk
 
@@ -33,6 +33,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     """Evaluate completed 5m candle using multi-timeframe 15m trend + 5m pullback rules."""
     checklist = {
         "trend_15m_aligned": False,
+        "trend_1h_aligned": False,
         "pullback_confirmed": False,
         "continuation_candle": False,
         "volume_confirmed": False,
@@ -61,8 +62,11 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     if frame.empty:
         return _no_trade("NO TRADE: no candle data available.", "NO_CANDLE_DATA")
 
-    # 1. Clean and timezone-align dataframe
-    raw = frame.iloc[-300:] if len(frame) > 300 else frame
+    # 1. Clean and timezone-align dataframe. Keep enough history for the
+    # completed-1h EMA50 gate; the 15m/5m calculations still use bounded
+    # windows below for predictable runtime.
+    trend_1h_lookback = max(300, int(getattr(cfg, "trend_1h_lookback_candles", 1200)))
+    raw = frame.iloc[-trend_1h_lookback:] if len(frame) > trend_1h_lookback else frame
     if isinstance(raw.index, pd.DatetimeIndex) and {"Open", "High", "Low", "Close", "Volume"}.issubset(raw.columns):
         df_5m = raw.copy()
         if df_5m.index.tz is None:
@@ -158,7 +162,37 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     macro_trend = "LONG" if is_bullish_15m else "SHORT"
     checklist["trend_15m_aligned"] = True
 
-    # 3a. Trend strength & overextension filter
+    # 3a. Higher-timeframe direction guard. Only completed 1h bars are used;
+    # the current partial hour must never authorize a 5m/15m entry.
+    if getattr(cfg, "trend_require_1h_alignment", True):
+        htf_window = df_5m.iloc[-trend_1h_lookback:].copy()
+        df_1h = resample_to_1h(htf_window)
+        min_1h_bars = max(1, int(getattr(cfg, "trend_min_completed_1h_bars", 12)))
+        if len(df_1h) < min_1h_bars:
+            return _no_trade(
+                f"NO TRADE: insufficient completed 1h candles for trend confirmation ({len(df_1h)} < {min_1h_bars}).",
+                "INSUFFICIENT_1H_BARS",
+                {"trend_1h_aligned": "INSUFFICIENT_1H_BARS"},
+            )
+
+        # Use a bounded EMA for the directional gate. The minimum-bar setting
+        # prevents this from being evaluated during the first few hourly bars.
+        ema20_1h = df_1h["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-1]
+        ema50_1h = df_1h["Close"].ewm(span=50, adjust=False, min_periods=1).mean().iloc[-1]
+        htf_aligned = (
+            (macro_trend == "LONG" and ema20_1h > ema50_1h)
+            or (macro_trend == "SHORT" and ema20_1h < ema50_1h)
+        )
+        if not htf_aligned:
+            return _no_trade(
+                f"NO TRADE: {macro_trend} conflicts with completed 1h EMA20/EMA50 trend "
+                f"(EMA20={ema20_1h:.2f}, EMA50={ema50_1h:.2f}).",
+                "TREND_1H_MISALIGNED",
+                {"trend_1h_aligned": "TREND_1H_MISALIGNED"},
+            )
+    checklist["trend_1h_aligned"] = True
+
+    # 3b. Trend strength & overextension filter
     df_15m["ADX"] = adx(df_15m["High"], df_15m["Low"], df_15m["Close"], 14)
     adx_15m = float(df_15m["ADX"].iloc[-1]) if pd.notna(df_15m["ADX"].iloc[-1]) else 0.0
 

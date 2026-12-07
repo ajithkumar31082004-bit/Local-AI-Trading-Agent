@@ -57,6 +57,30 @@ def test_outside_session_hours_rejected():
     assert sig.diagnostic_code == "OUTSIDE_SESSION_HOURS"
 
 
+def test_trend_following_rejects_short_counter_to_completed_1h_trend(monkeypatch):
+    """A bearish 15m setup must not short against a bullish completed 1h EMA trend."""
+    cfg = make_cfg(trend_require_1h_alignment=True)
+    df = create_synthetic_bearish_continuation_df()
+    htf = pd.DataFrame(
+        {
+            "Open": [100.0 + i for i in range(12)],
+            "High": [101.0 + i for i in range(12)],
+            "Low": [99.0 + i for i in range(12)],
+            "Close": [100.0 + i for i in range(12)],
+            "Volume": [1000.0] * 12,
+        },
+        index=pd.date_range("2026-10-30 08:00", periods=12, freq="1h", tz="Asia/Kolkata"),
+    )
+    monkeypatch.setattr("strategy.trend_following.resample_to_1h", lambda _: htf)
+
+    sig = evaluate_trend_following(df, cfg)
+
+    assert sig.direction == "NO TRADE"
+    assert sig.diagnostic_code == "TREND_1H_MISALIGNED"
+    assert sig.checklist["trend_15m_aligned"] is True
+    assert sig.checklist["trend_1h_aligned"] is False
+
+
 def test_trend_following_confirmed_short_signal():
     """Construct a clean 15m bearish trend + 5m pullback + bearish rejection continuation candle."""
     cfg = make_cfg(session_start="09:00", session_end="23:30")
@@ -74,6 +98,7 @@ def test_trend_following_confirmed_short_signal():
     assert sig.r_multiple >= 2.0
     assert sig.diagnostic_code == "SIGNAL_CONFIRMED"
     assert sig.checklist["trend_15m_aligned"] is True
+    assert sig.checklist["trend_1h_aligned"] is True
     assert sig.checklist["pullback_confirmed"] is True
     assert sig.checklist["continuation_candle"] is True
     assert sig.checklist["volume_confirmed"] is True
@@ -91,6 +116,7 @@ def test_trend_following_confirmed_long_signal():
     assert sig.tp > sig.entry
     assert sig.r_multiple >= 2.0
     assert sig.diagnostic_code == "SIGNAL_CONFIRMED"
+    assert sig.checklist["trend_1h_aligned"] is True
 
 
 def test_trend_following_overextended_rejected():

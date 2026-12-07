@@ -237,6 +237,35 @@ def test_executor_refuses_when_kill_switch_active(tmp_path):
     assert "Emergency Kill Switch is ACTIVE" in reason
 
 
+def test_executor_rejects_direct_trend_order_without_1h_alignment(tmp_path):
+    cfg_live = ORBSettings(
+        mode="LIVE",
+        strategy_type="TREND_FOLLOWING",
+        live_trading_acknowledged="YES",
+        api_key="real_key",
+        api_secret="real_secret",
+        state_path=tmp_path / "risk.json",
+    )
+    executor = DeltaLiveExecutor(cfg=cfg_live)
+
+    result = executor.execute_trade(
+        symbol="XAUTUSD",
+        direction="SHORT",
+        entry=3740.0,
+        stop_loss=3755.0,
+        take_profit=3710.0,
+        candle_timestamp="2026-10-28 21:00:00",
+        trade_context={
+            "strategy_name": "TREND_FOLLOWING",
+            "checklist": {"trend_1h_aligned": False},
+        },
+    )
+
+    assert result["success"] is False
+    assert result["status"] == "REJECTED"
+    assert result["details"]["diagnostic_code"] == "TREND_1H_ALIGNMENT_REQUIRED"
+
+
 def test_executor_idempotency_prevents_duplicate_orders(tmp_path):
     db_file = tmp_path / "live_orders.sqlite3"
     rec_svc = DeltaReconciliationService(db_path=db_file)

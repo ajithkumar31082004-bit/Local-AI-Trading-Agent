@@ -202,6 +202,20 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 "status": "REJECTED",
                 "details": None,
             }
+        # Defense in depth: direct callers must not bypass the strategy-level
+        # completed-1h alignment gate before reaching the live order path.
+        ctx = trade_context or {}
+        strategy_name = str(ctx.get("strategy_name") or getattr(self.cfg, "strategy_type", "")).upper()
+        if strategy_name in {"TREND", "TREND_FOLLOWING"}:
+            checklist = ctx.get("checklist") or {}
+            if checklist.get("trend_1h_aligned") is not True:
+                return {
+                    "success": False,
+                    "error": "Live trend-following order rejected: completed 1h EMA20/EMA50 alignment was not confirmed.",
+                    "status": "REJECTED",
+                    "details": {"diagnostic_code": "TREND_1H_ALIGNMENT_REQUIRED"},
+                }
+
         side = "buy" if clean_dir == "LONG" else "sell"
         audit_ok, audit_msg, details = self.validate_preflight(
             direction=clean_dir,
