@@ -34,6 +34,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     checklist = {
         "trend_15m_aligned": False,
         "trend_1h_aligned": False,
+        "trend_1h_strength": False,
         "pullback_confirmed": False,
         "continuation_candle": False,
         "volume_confirmed": False,
@@ -164,6 +165,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
 
     # 3a. Higher-timeframe direction guard. Only completed 1h bars are used;
     # the current partial hour must never authorize a 5m/15m entry.
+    adx_1h = None
     if getattr(cfg, "trend_require_1h_alignment", True):
         htf_window = df_5m.iloc[-trend_1h_lookback:].copy()
         df_1h = resample_to_1h(htf_window)
@@ -179,6 +181,8 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
         # prevents this from being evaluated during the first few hourly bars.
         ema20_1h = df_1h["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-1]
         ema50_1h = df_1h["Close"].ewm(span=50, adjust=False, min_periods=1).mean().iloc[-1]
+        adx_1h_series = adx(df_1h["High"], df_1h["Low"], df_1h["Close"], 14)
+        adx_1h = float(adx_1h_series.iloc[-1]) if pd.notna(adx_1h_series.iloc[-1]) else None
         htf_aligned = (
             (macro_trend == "LONG" and ema20_1h > ema50_1h)
             or (macro_trend == "SHORT" and ema20_1h < ema50_1h)
@@ -227,6 +231,28 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
         checklist["regime_trending"] = True
     else:
         checklist["regime_trending"] = True
+
+    # A directionally aligned but weak hourly trend is still a low-quality
+    # regime. Require a completed-hour ADX reading when the detailed regime
+    # filter is enabled; this rejects the prior 20.55 ADX setup. Run this
+    # after the 15m regime checks so existing diagnostics remain specific.
+    if getattr(cfg, "use_regime_filter", False):
+        min_1h_adx = float(getattr(cfg, "trend_min_1h_adx", 22.0))
+        if adx_1h is None:
+            return _no_trade(
+                "NO TRADE: insufficient completed 1h history for ADX confirmation.",
+                "INSUFFICIENT_1H_ADX",
+                {"trend_1h_strength": "INSUFFICIENT_1H_ADX"},
+            )
+        if adx_1h < min_1h_adx:
+            return _no_trade(
+                f"NO TRADE: completed 1h trend is too weak (ADX {adx_1h:.1f} < {min_1h_adx:.1f}).",
+                "REGIME_1H_WEAK_ADX",
+                {"trend_1h_strength": "REGIME_1H_WEAK_ADX"},
+            )
+        checklist["trend_1h_strength"] = True
+    else:
+        checklist["trend_1h_strength"] = True
 
     # 4. Compute 5m Indicators (EMA20, 20-bar Volume Avg, ATR14)
     df_5m_ind = add_orb_indicators(calc_window, ema_period=20, volume_period=20, atr_period=14)

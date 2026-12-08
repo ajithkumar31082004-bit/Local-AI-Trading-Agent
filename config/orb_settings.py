@@ -44,6 +44,9 @@ class ORBSettings:
     trend_require_1h_alignment: bool = os.getenv("TREND_REQUIRE_1H_ALIGNMENT", "true").lower() == "true"
     trend_min_completed_1h_bars: int = _int("TREND_MIN_COMPLETED_1H_BARS", 12)
     trend_1h_lookback_candles: int = _int("TREND_1H_LOOKBACK_CANDLES", 1200)
+    # Completed-hour ADX must confirm that the aligned higher-timeframe trend
+    # has enough strength to justify a live entry.
+    trend_min_1h_adx: float = _float("TREND_MIN_1H_ADX", 22.0)
     min_15m_adx: float = _float("MIN_15M_ADX", 22.0)
     min_ema_separation_atr: float = _float("MIN_EMA_SEPARATION_ATR", 0.3)
     min_stop_distance_atr: float = _float("MIN_STOP_DISTANCE_ATR", 1.0)

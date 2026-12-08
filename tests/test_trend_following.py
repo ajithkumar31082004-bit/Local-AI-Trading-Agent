@@ -81,6 +81,37 @@ def test_trend_following_rejects_short_counter_to_completed_1h_trend(monkeypatch
     assert sig.checklist["trend_1h_aligned"] is False
 
 
+def test_trend_following_rejects_weak_completed_1h_regime(monkeypatch):
+    """A directionally aligned but weak 1h trend must not authorize live entries."""
+    cfg = make_cfg(use_regime_filter=True, trend_min_1h_adx=22.0)
+    df = create_synthetic_bearish_continuation_df()
+    htf = pd.DataFrame(
+        {
+            "Open": [200.0 - i for i in range(48)],
+            "High": [201.0 - i for i in range(48)],
+            "Low": [199.0 - i for i in range(48)],
+            "Close": [200.0 - i for i in range(48)],
+            "Volume": [1000.0] * 48,
+        },
+        index=pd.date_range("2026-10-30 00:00", periods=48, freq="1h", tz="Asia/Kolkata"),
+    )
+    monkeypatch.setattr("strategy.trend_following.resample_to_1h", lambda _: htf)
+    real_adx = __import__("strategy.trend_following", fromlist=["adx"]).adx
+
+    def weak_hourly_adx(high, low, close, period=14):
+        if len(close) == len(htf):
+            return pd.Series([20.0] * len(close), index=close.index)
+        return real_adx(high, low, close, period)
+
+    monkeypatch.setattr("strategy.trend_following.adx", weak_hourly_adx)
+    sig = evaluate_trend_following(df, cfg)
+
+    assert sig.direction == "NO TRADE"
+    assert sig.diagnostic_code == "REGIME_1H_WEAK_ADX"
+    assert sig.checklist["trend_1h_aligned"] is True
+    assert sig.checklist["trend_1h_strength"] is False
+
+
 def test_trend_following_confirmed_short_signal():
     """Construct a clean 15m bearish trend + 5m pullback + bearish rejection continuation candle."""
     cfg = make_cfg(session_start="09:00", session_end="23:30")
