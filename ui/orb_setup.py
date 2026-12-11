@@ -201,7 +201,7 @@ def render_orb_setup():
         candles_df = None
         data_error = None
 
-        lookback_req = 300
+        lookback_req = max(300, int(getattr(default_orb_settings, "trend_1h_lookback_candles", 1200)))
         with st.spinner(f"Loading latest 5m candles for {symbol}..."):
             try:
                 candles_df = fetch_5m_candles(symbol=symbol, lookback_candles=lookback_req)
@@ -320,10 +320,12 @@ def render_orb_setup():
                 st.markdown(f"❌ <span style='color: #ef5350;'>{text}</span>", unsafe_allow_html=True)
 
         if "Trend" in strategy_choice:
-            st.subheader("📋 7-Point Trend-Following Verification Checklist")
+            st.subheader("📋 Trend-Following Verification Checklist")
             col_c1, col_c2, col_c3, col_c4 = st.columns(4)
             with col_c1:
                 badge(chk.get("trend_15m_aligned", False), "1. 15m Trend (EMA20 vs 50)")
+                badge(chk.get("trend_1h_aligned", False), "1h EMA20 vs EMA50")
+                badge(chk.get("trend_1h_strength", False), "1h ADX strength")
                 badge(chk.get("pullback_confirmed", False), "2. 5m EMA Pullback")
             with col_c2:
                 badge(chk.get("continuation_candle", False), "3. Rejection / Continuation")

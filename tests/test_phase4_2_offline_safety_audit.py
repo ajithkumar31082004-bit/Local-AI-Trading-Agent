@@ -810,7 +810,19 @@ def test_d5_04_network_timeout_before_simulated_response(tmp_path, monkeypatch):
         "aligned_sl": 3980.0,
         "aligned_tp": 4040.0,
     })):
-        res = executor.execute_trade("XAUTUSD", "LONG", 4000.0, 3980.0, 4040.0, "2026-11-12 12:05:00")
+        res = executor.execute_trade(
+            "XAUTUSD",
+            "LONG",
+            4000.0,
+            3980.0,
+            4040.0,
+            "2026-11-12 12:05:00",
+            trade_context={
+                "strategy_name": "TREND_FOLLOWING",
+                "checklist": {"trend_1h_aligned": True, "trend_1h_strength": True},
+                "quality_score": 0.85,
+            },
+        )
 
     assert res["success"] is False
     assert res["status"] == "TIMEOUT_HOLD"

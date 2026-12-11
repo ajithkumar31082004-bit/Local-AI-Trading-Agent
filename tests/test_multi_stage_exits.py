@@ -444,3 +444,111 @@ def test_live_executor_skips_take_profit_order_and_omits_limit_for_stop_market(t
     assert call_kwargs["stop_price"] < 3586.08
 
 
+def test_live_executor_profit_lock_mode_locks_only_at_trigger(tmp_path):
+    """PROFIT_LOCK mode skips premature 0.5R breakeven and locks +0.75R once excursion hits +1.5R."""
+    from unittest.mock import MagicMock
+    from services.delta_live_executor import DeltaLiveExecutor
+
+    cfg = ORBSettings(
+        symbol="XAUTUSD",
+        mode="LIVE",
+        live_trading_enabled=True,
+        live_trading_acknowledged="YES",
+        enable_multi_stage_exits=True,
+        exit_trail_mode="PROFIT_LOCK",
+        profit_lock_trigger_r=1.5,
+        profit_lock_r=0.75,
+        state_path=tmp_path / "live_state.json",
+    )
+    mock_client = MagicMock()
+    mock_client.change_order.return_value = {"success": True}
+    mock_account = MagicMock()
+    mock_account._fetch_open_positions.return_value = {
+        "success": True,
+        "result": [{"product_id": 131253, "size": 1, "entry_price": "3500.00"}],
+    }
+    mock_account._fetch_open_orders.return_value = {
+        "success": True,
+        "result": [
+            {
+                "id": 99994,
+                "product_id": 131253,
+                "side": "sell",
+                "stop_order_type": "stop_loss_order",
+                "stop_price": "3490.00",
+                "order_type": "market_order",
+                "reduce_only": True,
+            }
+        ],
+    }
+
+    executor = DeltaLiveExecutor(cfg=cfg, client=mock_client, account_service=mock_account)
+
+    # +1.2R must NOT ratchet yet
+    assert executor.manage_open_positions(current_price=3512.0) is None
+    assert mock_client.change_order.called is False
+
+    # +1.5R locks +0.75R (3507.50)
+    msg = executor.manage_open_positions(current_price=3515.0)
+    assert msg is not None
+    assert "Lock +0.75R Profit" in msg
+    assert mock_client.change_order.call_args[1]["stop_price"] == 3507.50
+
+
+def test_backtest_profit_lock_mode_and_htf_lookback():
+    """Verify PROFIT_LOCK parity in run_backtest and >300-bar lookback for TREND_FOLLOWING."""
+    import pandas as pd
+    from backtest.orb_backtest import run_backtest
+
+    times = pd.date_range("2026-11-20 09:00", periods=500, freq="5min", tz="Asia/Kolkata")
+    df = pd.DataFrame({
+        "Open": [3500.0] * 500,
+        "High": [3502.0] * 500,
+        "Low": [3498.0] * 500,
+        "Close": [3500.0] * 500,
+        "Volume": [1000.0] * 500,
+    }, index=times)
+    # Bar 450: LONG entry at 3500 (SL=3490, TP=3525)
+    # Bar 451: spikes to 3516 (+1.6R -> locks +0.75R = 3507.50 for bar 452+)
+    # Bar 452: pulls back to 3506 -> fills TRAILING_SL at 3507.50!
+    df.iloc[451, df.columns.get_loc("High")] = 3516.0
+    df.iloc[452, df.columns.get_loc("Low")] = 3506.0
+
+    observed_lengths = []
+
+    class FixedSig:
+        direction = "LONG"
+        timestamp = str(times[450])
+        entry = 3500.0
+        sl = 3490.0
+        tp = 3525.0
+        strategy_name = "TREND_FOLLOWING"
+
+    def mock_strat(prefix, cfg):
+        observed_lengths.append(len(prefix))
+        if str(prefix.index[-1]) == str(times[450]):
+            return FixedSig()
+        s = FixedSig()
+        s.direction = "NONE"
+        return s
+
+    cfg = ORBSettings(
+        strategy_type="TREND_FOLLOWING",
+        mode="BACKTEST",
+        session_start="00:00",
+        session_end="23:55",
+        last_entry_time="23:55",
+        close_at_eod=False,
+        enable_multi_stage_exits=True,
+        exit_trail_mode="PROFIT_LOCK",
+        profit_lock_trigger_r=1.5,
+        profit_lock_r=0.75,
+        trend_1h_lookback_candles=1200,
+    )
+    res = run_backtest(df, initial_equity=10000.0, cfg=cfg, chart_output_path=None, strategy_fn=mock_strat)
+    assert max(observed_lengths) > 300
+    assert res.trades == 1
+    assert res.trade_log[0]["exit"] == 3507.5
+    assert res.trade_log[0]["exit_reason"] == "TRAILING_SL"
+
+

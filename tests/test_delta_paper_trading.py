@@ -445,3 +445,162 @@ def test_15_safety_guard_blocks_execute_live_order(tmp_path):
 
     with pytest.raises(PaperSafetyViolation, match="CRITICAL SECURITY VIOLATION"):
         broker.execute_live_order(symbol="XAUTUSD", side="BUY", size=1)
+
+
+# --------------------------------------------------------------------------
+# Test 16: PaperBot strategy dispatch routes VWAP_EMA through arbitrator (disabled strategies)
+# --------------------------------------------------------------------------
+def test_16_paper_bot_routes_vwap_ema_through_arbitrator_respecting_disabled_check(tmp_path):
+    """Verify that when strategy_type=VWAP_EMA, the paper bot routes through arbitrator
+    and respects disabled_in_portfolio safety check instead of executing directly."""
+    from tests.fixtures.synthetic_market_data import create_synthetic_bearish_continuation_df
+
+    cfg = ORBSettings(mode="PAPER", strategy_type="VWAP_EMA", state_path=str(tmp_path / "paper_test_16_state.json"))
+    bot = DeltaPaperBot(cfg=cfg)
+
+    df = create_synthetic_bearish_continuation_df(continuation_vol=180000.0)
+
+    mock_feed = MagicMock()
+    readiness = MagicMock()
+    readiness.is_ready = True
+    readiness.missing_requirements = []
+    readiness.state = type('obj', (object,), {'value': 'READY'})
+    mock_feed.get_readiness.return_value = readiness
+    bot.feed = mock_feed
+
+    signal = bot._evaluate_strategy(df)
+
+    assert signal is not None, "Signal should be returned"
+    assert bot._last_arbitration is not None, "Signal should route through arbitrator"
+    assert bot._last_arbitration is not None
+
+    # VWAP_EMA must be rejected with STRATEGY_DISABLED_EXPERIMENTAL by arbitrator
+    vwap_ema_rejected = any(
+        name == "VWAP_EMA" and code == "STRATEGY_DISABLED_EXPERIMENTAL"
+        for name, code in bot._last_arbitration.rejected_strategies
+    )
+    assert vwap_ema_rejected, f"VWAP_EMA should be rejected as disabled. Rejected: {bot._last_arbitration.rejected_strategies}"
+
+    if signal.direction == "NO TRADE":
+        # TREND_FOLLOWING was also rejected or no eligible strategy
+        assert bot.broker.open_position is None, "No position should be open when NO TRADE signal"
+    else:
+        # TREND_FOLLOWING was eligible and selected (VWAP_EMA was rejected)
+        assert signal.strategy_name == "TREND_FOLLOWING", \
+            f"TREND_FOLLOWING should be winner (VWAP_EMA disabled), got {signal.strategy_name}"
+        # Verify position opened is from TREND_FOLLOWING
+        if bot.broker.open_position:
+            assert bot.broker.open_position["strategy_name"] == "TREND_FOLLOWING", \
+                f"Position should be from TREND_FOLLOWING, got {bot.broker.open_position['strategy_name']}"
+
+
+# --------------------------------------------------------------------------
+# Test 17: PaperBot strategy dispatch routes ORB through arbitrator (disabled strategies)
+# --------------------------------------------------------------------------
+def test_17_paper_bot_routes_orb_through_arbitrator_respecting_disabled_check(tmp_path):
+    """Verify that when strategy_type=ORB, the paper bot routes through arbitrator
+    and respects disabled_in_portfolio safety check instead of executing directly."""
+    from tests.fixtures.synthetic_market_data import create_synthetic_bearish_continuation_df
+
+    cfg = ORBSettings(mode="PAPER", strategy_type="ORB", state_path=str(tmp_path / "paper_test_17_state.json"))
+    bot = DeltaPaperBot(cfg=cfg)
+
+    df = create_synthetic_bearish_continuation_df(continuation_vol=180000.0)
+
+    mock_feed = MagicMock()
+    readiness = MagicMock()
+    readiness.is_ready = True
+    readiness.missing_requirements = []
+    readiness.state = type('obj', (object,), {'value': 'READY'})
+    mock_feed.get_readiness.return_value = readiness
+    bot.feed = mock_feed
+
+    signal = bot._evaluate_strategy(df)
+
+    assert signal is not None, "Signal should be returned"
+    assert bot._last_arbitration is not None, "Signal should route through arbitrator"
+
+    # ORB must be rejected with STRATEGY_DISABLED_EXPERIMENTAL by arbitrator
+    orb_rejected = any(
+        name == "ORB" and code == "STRATEGY_DISABLED_EXPERIMENTAL"
+        for name, code in bot._last_arbitration.rejected_strategies
+    )
+    assert orb_rejected, f"ORB should be rejected as disabled. Rejected: {bot._last_arbitration.rejected_strategies}"
+
+    if signal.direction == "NO TRADE":
+        # ORB was rejected with disabled code; no other eligible strategy
+        assert bot.broker.open_position is None, "No position should be open when NO TRADE signal"
+    else:
+        # TREND_FOLLOWING was eligible and selected (ORB was rejected)
+        assert signal.strategy_name == "TREND_FOLLOWING", \
+            f"Expected TREND_FOLLOWING as winner (ORB disabled), got {signal.strategy_name}"
+        if bot.broker.open_position:
+            assert bot.broker.open_position["strategy_name"] == "TREND_FOLLOWING", \
+                f"Position should be from TREND_FOLLOWING, got {bot.broker.open_position['strategy_name']}"
+
+
+# --------------------------------------------------------------------------
+# Test 18: PaperBot arbitrated strategies select TREND_FOLLOWING as winner when eligible
+# --------------------------------------------------------------------------
+def test_18_paper_bot_arbitrated_strategy_selects_trend_following_when_eligible(tmp_path):
+    """Verify that in trending regime, TREND_FOLLOWING is selected over disabled alternatives."""
+    from tests.fixtures.synthetic_market_data import create_synthetic_bearish_continuation_df
+
+    cfg = ORBSettings(
+        mode="PAPER",
+        strategy_type="PORTFOLIO",
+        state_path=str(tmp_path / "paper_test_18_state.json"),
+        min_signal_quality_score=0.65,
+    )
+    bot = DeltaPaperBot(cfg=cfg)
+
+    df = create_synthetic_bearish_continuation_df(continuation_vol=180000.0)
+
+    mock_feed = MagicMock()
+    readiness = MagicMock()
+    readiness.is_ready = True
+    readiness.missing_requirements = []
+    readiness.state = type('obj', (object,), {'value': 'READY'})
+    mock_feed.get_readiness.return_value = readiness
+    bot.feed = mock_feed
+
+    signal = bot._evaluate_strategy(df)
+
+    assert signal is not None
+    assert signal.strategy_name == "TREND_FOLLOWING", f"Expected TREND_FOLLOWING as winner, got {signal.strategy_name}"
+    assert signal.direction in ("LONG", "SHORT"), f"TREND_FOLLOWING should give direction, got {signal.direction}"
+
+    assert bot._last_arbitration is not None
+
+
+# --------------------------------------------------------------------------
+# Test 19: PaperBot direct TREND strategy evaluation works correctly
+# --------------------------------------------------------------------------
+def test_19_paper_bot_direct_trend_evaluation(tmp_path):
+    """Verify that TREND_FOLLOWING strategy evaluates directly when configured."""
+    from tests.fixtures.synthetic_market_data import create_synthetic_bullish_continuation_df
+
+    cfg = ORBSettings(
+        mode="PAPER",
+        strategy_type="TREND_FOLLOWING",
+        state_path=str(tmp_path / "paper_test_19_state.json"),
+    )
+    bot = DeltaPaperBot(cfg=cfg)
+
+    df = create_synthetic_bullish_continuation_df(continuation_vol=180000.0)
+
+    mock_feed = MagicMock()
+    readiness = MagicMock()
+    readiness.is_ready = True
+    readiness.missing_requirements = []
+    readiness.state = type('obj', (object,), {'value': 'READY'})
+    mock_feed.get_readiness.return_value = readiness
+    bot.feed = mock_feed
+
+    signal = bot._evaluate_strategy(df)
+
+    assert signal is not None
+    assert signal.strategy_name == "TREND_FOLLOWING"
+    assert signal.direction in ("LONG", "SHORT")
+
+    assert bot._last_arbitration is None

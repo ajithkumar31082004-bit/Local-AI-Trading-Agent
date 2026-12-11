@@ -328,10 +328,20 @@ def test_rejected_oversized_order_logs_auditable_security_event(tmp_path, caplog
 # ==============================================================================
 
 def test_bot_preflight_blocks_sizing_engine_before_broker(tmp_path):
-    """Verify DeltaPaperBot blocks oversized sizing before even invoking the broker."""
-    from datetime import time
-    from zoneinfo import ZoneInfo
+    """Verify DeltaPaperBot blocks oversized sizing before even invoking the broker.
+
+    TREND_FOLLOWING evaluates directly via evaluate_trend_following() (not through
+    arbitrator). This tests the central position size guard at the bot level.
+
+    Mocks evaluate_trend_following to return a valid signal, and size_position
+    to return oversized lots (484). The position size guard catches it before
+    broker submission.
+    """
     import pandas as pd
+    from datetime import time, datetime
+    from zoneinfo import ZoneInfo
+    from strategy.orb_ema_volume import Signal
+    from risk.position_sizing import RiskDecision
 
     broker_mock = MagicMock()
     broker_mock.open_position = None
@@ -351,23 +361,38 @@ def test_bot_preflight_blocks_sizing_engine_before_broker(tmp_path):
     bot.tz = ZoneInfo("Asia/Kolkata")
     bot.earliest_entry_t = time(0, 0)
     bot.last_entry_t = time(23, 59)
-    bot._strategy_type = "VWAP"
+    bot._strategy_type = "TREND_FOLLOWING"
     bot._last_rejection_reason = ""
+    bot._last_arbitration = None
 
-    sig = Signal(
+    # Create a valid signal that evaluate_trend_following would return
+    valid_sig = Signal(
         direction="LONG",
         entry=4127.90,
         sl=4113.95,
         tp=4155.80,
         r_multiple=2.0,
-        reason="Bullish test setup",
-        checklist={},
+        reason="Bullish trend confirmed",
+        checklist={"regime_approved": True, "no_conflict": True, "quality_threshold": True},
         timestamp="2026-11-06T12:00:00Z",
         quality_score=0.85,
+        strategy_name="TREND_FOLLOWING",
     )
 
-    # Mock a malicious sizing engine that returns 484 lots
-    with patch("services.delta_paper_bot.evaluate_vwap_ema", return_value=sig), \
+    # Create DataFrame with OHLCV columns and valid DatetimeIndex
+    idx = pd.date_range("2026-11-06 12:00", periods=50, freq="5min", tz="Asia/Kolkata")
+    df_mock = pd.DataFrame(
+        {
+            "Open": [4120.0] * 50,
+            "High": [4130.0] * 50,
+            "Low": [4110.0] * 50,
+            "Close": [4127.0] * 50,
+            "Volume": [100000.0] * 50,
+        },
+        index=idx,
+    )
+
+    with patch("services.delta_paper_bot.evaluate_trend_following", return_value=valid_sig), \
          patch("services.delta_paper_bot.size_position") as mock_size:
         mock_size.return_value = RiskDecision(
             approved=True,
@@ -380,7 +405,6 @@ def test_bot_preflight_blocks_sizing_engine_before_broker(tmp_path):
             reason="Mocked oversized sizing",
         )
 
-        df_mock = pd.DataFrame({"Close": [4127.0] * 50})
         bot._evaluate_strategy(df_mock)
 
         # Broker open_simulated_trade must NEVER have been called!

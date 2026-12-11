@@ -23,7 +23,7 @@ class ConfigurationError(ValueError):
 
 @dataclass(frozen=True)
 class ORBSettings:
-    strategy_type: str = os.getenv("STRATEGY_TYPE", "ORB").upper()  # "ORB", "TREND_FOLLOWING", "DUAL"
+    strategy_type: str = os.getenv("STRATEGY_TYPE", "TREND_FOLLOWING").upper()
     symbol: str = os.getenv("ORB_SYMBOL", "XAUTUSD")
     mode: str = os.getenv("TRADING_MODE", os.getenv("ORB_MODE", "PAPER")).upper()
     live_trading_enabled: bool = os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
@@ -44,13 +44,21 @@ class ORBSettings:
     trend_require_1h_alignment: bool = os.getenv("TREND_REQUIRE_1H_ALIGNMENT", "true").lower() == "true"
     trend_min_completed_1h_bars: int = _int("TREND_MIN_COMPLETED_1H_BARS", 12)
     trend_1h_lookback_candles: int = _int("TREND_1H_LOOKBACK_CANDLES", 1200)
-    # Completed-hour ADX must confirm that the aligned higher-timeframe trend
-    # has enough strength to justify a live entry.
+    # Completed-hour ADX must confirm trend strength on every trend-following
+    # entry. This floor is not gated by USE_REGIME_FILTER.
     trend_min_1h_adx: float = _float("TREND_MIN_1H_ADX", 22.0)
+    # Continuation bar must clear average volume (history losses often had <1.0x HTF vol).
+    trend_min_vol_ratio: float = _float("TREND_MIN_VOL_RATIO", 1.0)
+    # Require 15m +DI/-DI momentum agreement with EMA stack (filters early reversals).
+    trend_require_15m_di: bool = os.getenv("TREND_REQUIRE_15M_DI", "true").lower() == "true"
+    # ORB live history stopped out hard without HTF confirmation; require it by default.
+    orb_require_1h_trend: bool = os.getenv("ORB_REQUIRE_1H_TREND", "true").lower() == "true"
     min_15m_adx: float = _float("MIN_15M_ADX", 22.0)
     min_ema_separation_atr: float = _float("MIN_EMA_SEPARATION_ATR", 0.3)
     min_stop_distance_atr: float = _float("MIN_STOP_DISTANCE_ATR", 1.0)
     max_friction_to_risk_ratio: float = _float("MAX_FRICTION_TO_RISK_RATIO", 0.25)
+    # Hard ceiling on LIVE/ALERT lot count (Excel Nov 24 used 4 lots into cascading losses).
+    max_live_lots: int = _int("ORB_MAX_LIVE_LOTS", 2)
     # Multi-Strategy Parameters
     bb_period: int = _int("BB_PERIOD", 20)
     bb_std: float = _float("BB_STD", 2.0)
@@ -62,7 +70,8 @@ class ORBSettings:
     atr_compression_ratio: float = _float("ATR_COMPRESSION_RATIO", 0.85)
     liquidity_sweep_lookback: int = _int("LIQUIDITY_SWEEP_LOOKBACK", 20)
     liquidity_sweep_min_buffer_atr: float = _float("LIQUIDITY_SWEEP_MIN_BUFFER_ATR", 0.1)
-    min_signal_quality_score: float = _float("MIN_SIGNAL_QUALITY_SCORE", 0.65)
+    # Raised from 0.65 after live book showed quality≈0.70 weak-ADX losers still filling.
+    min_signal_quality_score: float = _float("MIN_SIGNAL_QUALITY_SCORE", 0.75)
     orb_minutes: int = _int("ORB_MINUTES", 15)
     ema_period: int = _int("ORB_EMA_PERIOD", 20)
     ema_fast_period: int = _int("ORB_EMA_FAST_PERIOD", 20)
@@ -94,7 +103,11 @@ class ORBSettings:
     apply_gst: bool = os.getenv("DELTA_APPLY_GST", "false").lower() == "true"
     enable_multi_stage_exits: bool = os.getenv("ENABLE_MULTI_STAGE_EXITS", "false").lower() == "true"
     breakeven_trigger_r: float = _float("BREAKEVEN_TRIGGER_R", 1.0)
+    exit_trail_mode: str = os.getenv("EXIT_TRAIL_MODE", "LADDER").upper()
+    profit_lock_trigger_r: float = _float("PROFIT_LOCK_TRIGGER_R", 1.5)
+    profit_lock_r: float = _float("PROFIT_LOCK_R", 0.75)
     close_at_eod: Optional[bool] = None
+    long_only: bool = os.getenv("STRATEGY_LONG_ONLY", "false").lower() == "true"
     state_path: Path = ROOT / "data" / "orb_risk_state.json"
     journal_path: Path = ROOT / "data" / "orb_journal.sqlite3"
     api_base_url: str = os.getenv("ORB_DELTA_API_BASE_URL", os.getenv("DELTA_EXCHANGE_BASE_URL", "https://api.india.delta.exchange")).rstrip("/").replace("https://india.delta.exchange", "https://api.india.delta.exchange")

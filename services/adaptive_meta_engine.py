@@ -53,7 +53,9 @@ DEFAULT_STRATEGY_REGISTRY: Dict[str, StrategyModule] = {
         name="HTF_SWING_BREAKOUT",
         evaluator=evaluate_htf_swing_breakout,
         allowed_regimes=(MarketRegime.TRENDING_BULLISH, MarketRegime.VOLATILE_BREAKOUT),
-        default_prior_weight=1.15,
+        default_prior_weight=0.0,
+        enabled_by_default=False,
+        default_suspension_reason="Disabled: no saved backtest edge versus trend-following.",
         self_regime_gated=True,
         tunable_bounds={"min_adx_1h": (18.0, 24.0), "min_vol_ratio": (1.0, 1.4)},
     ),
@@ -80,7 +82,9 @@ DEFAULT_STRATEGY_REGISTRY: Dict[str, StrategyModule] = {
         name="ORB",
         evaluator=evaluate_orb,
         allowed_regimes=(MarketRegime.VOLATILE_BREAKOUT,),
-        default_prior_weight=1.0,
+        default_prior_weight=0.0,
+        enabled_by_default=False,
+        default_suspension_reason="Disabled: live book was mostly ORB stop-outs (about 25% win rate) and the backtest sample was only 6 trades.",
     ),
     "ATR_COMPRESSION_BREAKOUT": StrategyModule(
         name="ATR_COMPRESSION_BREAKOUT",
@@ -299,6 +303,18 @@ class AdaptiveStrategyMetaLearner:
         for name, mod in self.registry.items():
             strat_trades = by_strategy[name]
             n = len(strat_trades)
+            if not mod.enabled_by_default:
+                self.state.strategy_stats[name] = asdict(
+                    StrategyPerformanceStats(
+                        strategy_name=name,
+                        trades_seen=n,
+                        meta_weight=0.0,
+                        suspended=True,
+                        suspension_reason=mod.default_suspension_reason or "Disabled: negative historical expectancy.",
+                        last_updated_at=now_iso,
+                    )
+                )
+                continue
             if n == 0:
                 self.state.strategy_stats[name] = asdict(
                     StrategyPerformanceStats(

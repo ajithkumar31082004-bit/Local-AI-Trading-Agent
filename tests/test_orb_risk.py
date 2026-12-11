@@ -39,6 +39,26 @@ def test_position_sizing_contract_spec_and_margin():
     assert res.estimated_margin <= 1000.0
 
 
+def test_live_lot_cap_blocks_nov24_style_oversize():
+    """Excel Nov 24 used 4 lots into cascading losses; LIVE sizing must honor max_live_lots."""
+    cfg = ORBSettings(
+        mode="LIVE",
+        live_trading_acknowledged="YES",
+        live_trading_enabled=True,
+        api_key="real_key",
+        api_secret="real_secret",
+        risk_pct=5.0,
+        contract_size_xaut=0.001,
+        leverage=100.0,
+        max_margin_pct_equity=50.0,
+        lot_increment=1,
+        max_live_lots=2,
+    )
+    res = size_position(3600.0, 3580.0, 500.0, cfg)
+    assert res.approved
+    assert res.lots <= 2
+
+
 def test_daily_trade_limit_persists_across_instances(tmp_path):
     cfg = ORBSettings(max_trades_per_day=1, daily_loss_limit_pct=1.5, cooldown_after_loss_minutes=60)
     state_file = tmp_path / "risk_state.json"

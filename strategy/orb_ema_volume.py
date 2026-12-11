@@ -5,7 +5,7 @@ from typing import Any, Optional, Dict
 import pandas as pd
 from zoneinfo import ZoneInfo
 from config.orb_settings import ORBSettings, settings
-from indicators.orb_indicators import add_orb_indicators, ema_cross_count, ema_slope
+from indicators.orb_indicators import add_orb_indicators, adx, ema_cross_count, ema_slope, resample_to_1h
 
 
 @dataclass
@@ -57,7 +57,7 @@ def _no_trade(
 def _prepare(frame: pd.DataFrame, cfg: ORBSettings) -> pd.DataFrame:
     if frame.empty:
         return frame.copy()
-    raw = frame.iloc[-300:] if len(frame) > 300 else frame
+    raw = frame.iloc[-600:] if len(frame) > 600 else frame
     if isinstance(raw.index, pd.DatetimeIndex) and {"Open", "High", "Low", "Close", "Volume"}.issubset(raw.columns):
         out = raw.copy()
         if out.index.tz is None:
@@ -128,6 +128,8 @@ def evaluate_orb(frame: pd.DataFrame, cfg: ORBSettings = settings) -> Signal:
         "rejection": False,
         "rr_ok": False,
         "risk_ok": None,
+        "trend_1h_aligned": False,
+        "trend_1h_strength": False,
     }
 
     checklist = dict(base_check)
@@ -407,6 +409,55 @@ def evaluate_orb(frame: pd.DataFrame, cfg: ORBSettings = settings) -> Signal:
                 break
 
             checklist["rr_ok"] = True
+
+            # Live ORB book lost heavily without HTF confirmation. Require completed
+            # 1h EMA direction + ADX strength before confirming the breakout.
+            if getattr(cfg, "orb_require_1h_trend", True):
+                lookback = max(300, int(getattr(cfg, "trend_1h_lookback_candles", 1200)))
+                htf_src = frame.iloc[-lookback:] if len(frame) > lookback else frame
+                htf_df = _prepare(htf_src, cfg)
+                df_1h = resample_to_1h(htf_df[["Open", "High", "Low", "Close", "Volume"]])
+                min_1h_bars = max(1, int(getattr(cfg, "trend_min_completed_1h_bars", 12)))
+                if len(df_1h) < min_1h_bars:
+                    failed_reason = (
+                        f"NO TRADE: insufficient completed 1h candles for ORB HTF confirmation "
+                        f"({len(df_1h)} < {min_1h_bars})."
+                    )
+                    failed_code = "INSUFFICIENT_1H_BARS"
+                    break
+                ema20_1h = float(df_1h["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-1])
+                ema50_1h = float(df_1h["Close"].ewm(span=50, adjust=False, min_periods=1).mean().iloc[-1])
+                adx_1h_series = adx(df_1h["High"], df_1h["Low"], df_1h["Close"], 14)
+                adx_1h = float(adx_1h_series.iloc[-1]) if pd.notna(adx_1h_series.iloc[-1]) else None
+                htf_aligned = (
+                    (breakout_dir == "LONG" and ema20_1h > ema50_1h)
+                    or (breakout_dir == "SHORT" and ema20_1h < ema50_1h)
+                )
+                if not htf_aligned:
+                    failed_reason = (
+                        f"NO TRADE: ORB {breakout_dir} conflicts with completed 1h EMA20/EMA50 "
+                        f"(EMA20={ema20_1h:.2f}, EMA50={ema50_1h:.2f})."
+                    )
+                    failed_code = "TREND_1H_MISALIGNED"
+                    break
+                checklist["trend_1h_aligned"] = True
+                min_1h_adx = float(getattr(cfg, "trend_min_1h_adx", 22.0))
+                if adx_1h is None:
+                    failed_reason = "NO TRADE: insufficient completed 1h history for ORB ADX confirmation."
+                    failed_code = "INSUFFICIENT_1H_ADX"
+                    break
+                if adx_1h < min_1h_adx:
+                    failed_reason = (
+                        f"NO TRADE: completed 1h trend is too weak for ORB "
+                        f"(ADX {adx_1h:.1f} < {min_1h_adx:.1f})."
+                    )
+                    failed_code = "REGIME_1H_WEAK_ADX"
+                    break
+                checklist["trend_1h_strength"] = True
+            else:
+                checklist["trend_1h_aligned"] = True
+                checklist["trend_1h_strength"] = True
+
             vol_ratio = vol / max(float(vol_avg), 1e-6)
             quality_score = 0.60
             if vol_ratio >= 1.50:
@@ -421,7 +472,14 @@ def evaluate_orb(frame: pd.DataFrame, cfg: ORBSettings = settings) -> Signal:
                 quality_score += 0.10
             elif net_r >= 2.0:
                 quality_score += 0.05
+            if checklist.get("trend_1h_strength"):
+                quality_score += 0.05
             quality_score = min(1.0, round(quality_score, 2))
+            min_quality = float(getattr(cfg, "min_signal_quality_score", 0.75))
+            if quality_score < min_quality:
+                failed_reason = f"NO TRADE: signal quality {quality_score:.2f} below minimum {min_quality:.2f}."
+                failed_code = "QUALITY_BELOW_MINIMUM"
+                break
 
             latest_signal = Signal(
                 direction=breakout_dir,

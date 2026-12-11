@@ -46,16 +46,18 @@ def test_meta_learner_disables_negative_edge_defaults_and_suspends_losers(tmp_pa
     assert learner.get_strategy_weight("ATR_COMPRESSION_BREAKOUT") == 0.0
     assert learner.is_suspended("VWAP_EMA")[0] is True
     assert learner.get_strategy_weight("VWAP_EMA") == 0.0
+    assert learner.is_suspended("ORB")[0] is True
+    assert learner.is_suspended("HTF_SWING_BREAKOUT")[0] is True
     assert DEFAULT_STRATEGY_REGISTRY["HTF_SWING_BREAKOUT"].self_regime_gated is True
     assert MarketRegime.UNCERTAIN in DEFAULT_STRATEGY_REGISTRY["TREND_FOLLOWING"].allowed_regimes
 
     trades = []
-    # 6 losing ORB trades -> must auto-suspend an initially-enabled strategy
     for i in range(6):
         trades.append(_closed_trade("ORB", -1.0, i))
-    # 5 profitable HTF_SWING_BREAKOUT trades -> boosted weight <= 1.5
     for i in range(6, 11):
         trades.append(_closed_trade("HTF_SWING_BREAKOUT", 2.0 if i % 2 == 0 else -0.5, i))
+    for i in range(11, 15):
+        trades.append(_closed_trade("TREND_FOLLOWING", 1.5, i))
 
     state = learner.update_from_trades(trades, save=True)
     assert state_file.exists()
@@ -78,9 +80,12 @@ def test_meta_learner_disables_negative_edge_defaults_and_suspends_losers(tmp_pa
     assert learner.is_suspended("ORB")[0] is True
 
     htf_stats = state.strategy_stats["HTF_SWING_BREAKOUT"]
-    assert htf_stats["suspended"] is False
-    assert htf_stats["meta_weight"] > DEFAULT_STRATEGY_REGISTRY["HTF_SWING_BREAKOUT"].default_prior_weight
-    assert htf_stats["meta_weight"] <= 1.50
+    assert htf_stats["suspended"] is True
+    assert htf_stats["meta_weight"] == 0.0
+    trend_stats = state.strategy_stats["TREND_FOLLOWING"]
+    assert trend_stats["suspended"] is False
+    assert trend_stats["meta_weight"] > DEFAULT_STRATEGY_REGISTRY["TREND_FOLLOWING"].default_prior_weight
+    assert trend_stats["meta_weight"] <= 1.50
 
 
 def test_meta_learner_drawdown_raises_quality_floor_and_syncs_journal(tmp_path):

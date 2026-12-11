@@ -93,6 +93,9 @@ def _build_post_trade_review(
             why_reasons.append(f"chased extended entry ({abs(ext_atr):.2f} ATR from EMA)")
         if vol_ratio is not None and vol_ratio < 1.0:
             why_reasons.append(f"below-average entry volume ({vol_ratio:.2f}x < 1.0x)")
+        min_1h_adx = float(getattr(settings, "trend_min_1h_adx", 22.0))
+        if adx_1h is not None and adx_1h < min_1h_adx:
+            why_reasons.append(f"weak 1h trend (ADX={adx_1h:.1f} < {min_1h_adx:.1f})")
         if stop_loss is not None and ema20_15m is not None and dir_upper in {"LONG", "SHORT"}:
             sl_inside_15m = (dir_upper == "LONG" and stop_loss > ema20_15m) or (dir_upper == "SHORT" and stop_loss < ema20_15m)
             if sl_inside_15m:

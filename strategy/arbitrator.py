@@ -112,9 +112,16 @@ def arbitrate_strategies(frame: pd.DataFrame, cfg: ORBSettings = settings) -> Ar
             decision=decision_code,
         )
 
-    # 2. Evaluate only strategies allowed by the identified regime
-    # Phase 4.7: Full multi-strategy ensemble active; regime gating filters eligibility
-    disabled_in_portfolio = set()
+    # Only trend-following stays active. The saved Aug–Oct backtest had it at
+    # 37.8% win rate and profit factor 1.09. ORB, VWAP, Bollinger, ATR breakout,
+    # and liquidity sweep all lost money or had too few trades to trust.
+    disabled_in_portfolio = {
+        "ORB",
+        "VWAP_EMA",
+        "BB_RSI_MEAN_REVERSION",
+        "ATR_COMPRESSION_BREAKOUT",
+        "LIQUIDITY_SWEEP",
+    }
 
     eval_dispatch = {
         "ORB": evaluate_orb,

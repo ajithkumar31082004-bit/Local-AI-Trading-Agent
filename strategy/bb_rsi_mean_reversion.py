@@ -163,6 +163,10 @@ def evaluate_bb_rsi(frame: pd.DataFrame, cfg: ORBSettings = settings) -> Signal:
     if is_long_setup and is_short_setup:
         return _no_trade("NO TRADE: conflicting Bollinger Band extremes detected.", "CONFLICTING_BAND_SIGNALS")
 
+    # long_only filtering: block SHORT signals when long_only mode is enabled
+    if is_short_setup and getattr(cfg, "long_only", False):
+        return _no_trade("NO TRADE: SHORT signal but long_only mode enabled.", "LONG_ONLY_FILTERED")
+
     if is_long_setup:
         direction = "LONG"
         # Must close back inside lower band and print bullish reversal candle

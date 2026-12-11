@@ -266,6 +266,63 @@ def test_executor_rejects_direct_trend_order_without_1h_alignment(tmp_path):
     assert result["details"]["diagnostic_code"] == "TREND_1H_ALIGNMENT_REQUIRED"
 
 
+def test_executor_rejects_direct_trend_order_without_1h_strength(tmp_path):
+    cfg_live = ORBSettings(
+        mode="LIVE",
+        strategy_type="TREND_FOLLOWING",
+        live_trading_acknowledged="YES",
+        api_key="real_key",
+        api_secret="real_secret",
+        state_path=tmp_path / "risk.json",
+    )
+    executor = DeltaLiveExecutor(cfg=cfg_live)
+
+    result = executor.execute_trade(
+        symbol="XAUTUSD",
+        direction="SHORT",
+        entry=3739.51,
+        stop_loss=3750.15,
+        take_profit=3708.45,
+        candle_timestamp="2026-12-09 12:00:00",
+        trade_context={
+            "strategy_name": "TREND_FOLLOWING",
+            "checklist": {"trend_1h_aligned": True, "trend_1h_strength": False},
+        },
+    )
+
+    assert result["success"] is False
+    assert result["status"] == "REJECTED"
+    assert result["details"]["diagnostic_code"] == "TREND_1H_STRENGTH_REQUIRED"
+
+
+def test_executor_rejects_low_quality_live_order(tmp_path):
+    cfg_live = ORBSettings(
+        mode="LIVE",
+        strategy_type="TREND_FOLLOWING",
+        live_trading_acknowledged="YES",
+        api_key="real_key",
+        api_secret="real_secret",
+        min_signal_quality_score=0.75,
+        state_path=tmp_path / "risk.json",
+    )
+    executor = DeltaLiveExecutor(cfg=cfg_live)
+    result = executor.execute_trade(
+        symbol="XAUTUSD",
+        direction="SHORT",
+        entry=3739.51,
+        stop_loss=3750.15,
+        take_profit=3708.45,
+        candle_timestamp="2026-12-09 12:00:00",
+        trade_context={
+            "strategy_name": "TREND_FOLLOWING",
+            "checklist": {"trend_1h_aligned": True, "trend_1h_strength": True},
+            "quality_score": 0.70,
+        },
+    )
+    assert result["success"] is False
+    assert result["details"]["diagnostic_code"] == "QUALITY_BELOW_MINIMUM"
+
+
 def test_executor_idempotency_prevents_duplicate_orders(tmp_path):
     db_file = tmp_path / "live_orders.sqlite3"
     rec_svc = DeltaReconciliationService(db_path=db_file)
@@ -398,6 +455,11 @@ def test_executor_mocked_order_submission_payload(tmp_path, monkeypatch):
         stop_loss=4040.0,
         take_profit=4070.0,
         candle_timestamp="2026-10-28 21:10:00",
+        trade_context={
+            "strategy_name": "TREND_FOLLOWING",
+            "checklist": {"trend_1h_aligned": True, "trend_1h_strength": True},
+            "quality_score": 0.85,
+        },
     )
 
     assert result["success"] is True
@@ -696,7 +758,17 @@ def test_live_executor_marketable_limit_entry_applies_slippage_cushion_safely(tm
 
     # LONG at 4000.00 -> +0.05% cushion = 4002.00 (< TP 4025.00)
     res_l = executor.execute_trade(
-        symbol="XAUTUSD", direction="LONG", entry=4000.0, stop_loss=3990.0, take_profit=4025.0, candle_timestamp="2026-12-04 10:00:00"
+        symbol="XAUTUSD",
+        direction="LONG",
+        entry=4000.0,
+        stop_loss=3990.0,
+        take_profit=4025.0,
+        candle_timestamp="2026-12-04 10:00:00",
+        trade_context={
+            "strategy_name": "TREND_FOLLOWING",
+            "checklist": {"trend_1h_aligned": True, "trend_1h_strength": True},
+            "quality_score": 0.85,
+        },
     )
     assert res_l["success"] is True
     assert sent_payloads[0]["order_type"] == "limit_order"
@@ -704,7 +776,17 @@ def test_live_executor_marketable_limit_entry_applies_slippage_cushion_safely(tm
 
     # SHORT at 4000.00 -> -0.05% cushion = 3998.00 (> TP 3975.00)
     res_s = executor.execute_trade(
-        symbol="XAUTUSD", direction="SHORT", entry=4000.0, stop_loss=4010.0, take_profit=3975.0, candle_timestamp="2026-12-04 10:05:00"
+        symbol="XAUTUSD",
+        direction="SHORT",
+        entry=4000.0,
+        stop_loss=4010.0,
+        take_profit=3975.0,
+        candle_timestamp="2026-12-04 10:05:00",
+        trade_context={
+            "strategy_name": "TREND_FOLLOWING",
+            "checklist": {"trend_1h_aligned": True, "trend_1h_strength": True},
+            "quality_score": 0.85,
+        },
     )
     assert res_s["success"] is True
     assert sent_payloads[1]["order_type"] == "limit_order"

@@ -382,14 +382,12 @@ class DeltaPaperBot:
         strat = self._strategy_type
         if strat in ("TREND", "TREND_FOLLOWING"):
             sig = evaluate_trend_following(df_candles, self.cfg)
-        elif strat in ("VWAP", "VWAP_EMA"):
-            sig = evaluate_vwap_ema(df_candles, self.cfg)
-        elif strat == "ORB":
-            sig = evaluate_orb(df_candles, self.cfg)
         elif strat in ("HTF_SWING_BREAKOUT", "HTF_BREAKOUT"):
             from strategy.htf_swing_breakout import evaluate_htf_swing_breakout
             sig = evaluate_htf_swing_breakout(df_candles, self.cfg)
-        else:  # PORTFOLIO / ARBITRATED
+        else:  # ORB / PORTFOLIO / ARBITRATED / VWAP / VWAP_EMA
+            # Route ORB, VWAP/VWAP_EMA through arbitrator to respect disabled_in_portfolio safety check
+            # See strategy/arbitrator.py: ORB, VWAP_EMA are in disabled_in_portfolio pending validation
             arb_res = arbitrate_strategies(df_candles, self.cfg)
             self._last_arbitration = arb_res
             sig = arb_res.winning_signal

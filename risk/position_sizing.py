@@ -107,12 +107,16 @@ def size_position(entry: float, stop: float, equity: float, cfg: ORBSettings = s
 
     # In PAPER mode (Phase 3.23), position size is fixed to exactly 1 micro-lot
     # 1 lot is a ceiling and strictly conditioned on satisfying both risk budget and margin limit.
-    if getattr(cfg, "mode", "PAPER") == "PAPER":
+    mode = str(getattr(cfg, "mode", "PAPER")).upper()
+    if mode == "PAPER":
         lots = APPROVED_MAX_PAPER_LOTS
     else:
         raw_lots = int(risk_budget // per_lot_risk)
         lots = (raw_lots // cfg.lot_increment) * cfg.lot_increment
         lots = min(lots, max_margin_lots)
+        if mode in {"LIVE", "ALERT", "ALERT_ONLY"}:
+            max_live_lots = max(1, int(getattr(cfg, "max_live_lots", 2)))
+            lots = min(lots, max_live_lots)
         if lots < 1:
             return RiskDecision(
                 approved=False,

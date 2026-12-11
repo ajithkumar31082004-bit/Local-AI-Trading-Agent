@@ -83,39 +83,48 @@ def ema_cross_count(close: pd.Series, ema_line: pd.Series, lookback: int = 10) -
     return int(np.count_nonzero(signs[1:] != signs[:-1]))
 
 
+def directional_indicators(
+    high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14
+) -> Tuple[pd.Series, pd.Series, pd.Series]:
+    """Calculate Welles Wilder ADX, +DI, and -DI without lookahead bias."""
+    if period < 1:
+        raise ValueError("period must be >= 1")
+    if high.empty or low.empty or close.empty:
+        empty = pd.Series(dtype=float)
+        return empty, empty, empty
+
+    prev_close = close.astype(float).shift(1)
+    tr1 = high.astype(float) - low.astype(float)
+    tr2 = (high.astype(float) - prev_close).abs()
+    tr3 = (low.astype(float) - prev_close).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+    up_move = high.astype(float) - high.astype(float).shift(1)
+    down_move = low.astype(float).shift(1) - low.astype(float)
+
+    pos_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    neg_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+    alpha = 1.0 / period
+    tr_smooth = pd.Series(tr).ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+    pos_dm_smooth = pd.Series(pos_dm, index=close.index).ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+    neg_dm_smooth = pd.Series(neg_dm, index=close.index).ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+
+    pos_di = 100.0 * (pos_dm_smooth / tr_smooth.add(1e-12))
+    neg_di = 100.0 * (neg_dm_smooth / tr_smooth.add(1e-12))
+
+    dx = 100.0 * (pos_di - neg_di).abs() / (pos_di + neg_di + 1e-12)
+    adx_series = dx.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+    return adx_series, pos_di, neg_di
+
+
 def adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
     """Calculate Welles Wilder's Average Directional Index (ADX) without lookahead bias.
     
     Returns NaN for bars before min_periods is satisfied.
     ADX >= 22-25 indicates trending market regime; ADX < 20 indicates ranging/choppy regime.
     """
-    if period < 1:
-        raise ValueError("period must be >= 1")
-    if high.empty or low.empty or close.empty:
-        return pd.Series(dtype=float)
-    
-    prev_close = close.astype(float).shift(1)
-    tr1 = high.astype(float) - low.astype(float)
-    tr2 = (high.astype(float) - prev_close).abs()
-    tr3 = (low.astype(float) - prev_close).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-    
-    up_move = high.astype(float) - high.astype(float).shift(1)
-    down_move = low.astype(float).shift(1) - low.astype(float)
-    
-    pos_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    neg_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-    
-    alpha = 1.0 / period
-    tr_smooth = pd.Series(tr).ewm(alpha=alpha, adjust=False, min_periods=period).mean()
-    pos_dm_smooth = pd.Series(pos_dm, index=close.index).ewm(alpha=alpha, adjust=False, min_periods=period).mean()
-    neg_dm_smooth = pd.Series(neg_dm, index=close.index).ewm(alpha=alpha, adjust=False, min_periods=period).mean()
-    
-    pos_di = 100.0 * (pos_dm_smooth / tr_smooth.add(1e-12))
-    neg_di = 100.0 * (neg_dm_smooth / tr_smooth.add(1e-12))
-    
-    dx = 100.0 * (pos_di - neg_di).abs() / (pos_di + neg_di + 1e-12)
-    return dx.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+    return directional_indicators(high, low, close, period=period)[0]
 
 
 def vwap(high: pd.Series, low: pd.Series, close: pd.Series, volume: pd.Series) -> pd.Series:

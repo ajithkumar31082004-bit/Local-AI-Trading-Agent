@@ -49,7 +49,7 @@ def test_confirmed_vwap_ema_short():
     sig = evaluate_vwap_ema(df, cfg)
 
     assert sig.direction == "SHORT"
-    assert sig.entry == df["Close"].iloc[159]
+    assert sig.entry == df["Close"].iloc[-1]
     assert sig.sl > sig.entry
     assert sig.tp < sig.entry
     assert sig.r_multiple >= 2.0
@@ -64,7 +64,7 @@ def test_confirmed_vwap_ema_long():
     sig = evaluate_vwap_ema(df, cfg)
 
     assert sig.direction == "LONG"
-    assert sig.entry == df["Close"].iloc[159]
+    assert sig.entry == df["Close"].iloc[-1]
     assert sig.sl < sig.entry
     assert sig.tp > sig.entry
     assert sig.r_multiple >= 2.0

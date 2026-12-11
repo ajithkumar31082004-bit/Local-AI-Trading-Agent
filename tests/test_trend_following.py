@@ -28,6 +28,8 @@ def make_cfg(**kwargs):
         "leverage": 100.0,
         "risk_pct": 2.0,
         "max_margin_pct_equity": 50.0,
+        "min_signal_quality_score": 0.60,
+        "trend_min_vol_ratio": 1.0,
     }
     defaults.update(kwargs)
     return ORBSettings(**defaults)
@@ -81,6 +83,47 @@ def test_trend_following_rejects_short_counter_to_completed_1h_trend(monkeypatch
     assert sig.checklist["trend_1h_aligned"] is False
 
 
+def test_trend_following_rejects_dec9_style_quality_and_volume_gates():
+    """Excel Dec-9 loser profile: quality 0.70 and sub-average continuation must not fill."""
+    cfg = make_cfg(min_signal_quality_score=0.95, trend_min_vol_ratio=2.0)
+    df = create_synthetic_bearish_continuation_df(continuation_vol=120000.0)
+    sig = evaluate_trend_following(df, cfg)
+    assert sig.direction == "NO TRADE"
+    assert sig.diagnostic_code in {"VOLUME_BELOW_THRESHOLD", "QUALITY_BELOW_MINIMUM"}
+
+
+def test_trend_following_rejects_weak_1h_adx_when_regime_filter_is_off(monkeypatch):
+    """The live default leaves USE_REGIME_FILTER off. ADX 12–20 must still be rejected."""
+    cfg = make_cfg(use_regime_filter=False, trend_min_1h_adx=22.0)
+    df = create_synthetic_bearish_continuation_df()
+    htf = pd.DataFrame(
+        {
+            "Open": [200.0 - i for i in range(48)],
+            "High": [201.0 - i for i in range(48)],
+            "Low": [199.0 - i for i in range(48)],
+            "Close": [200.0 - i for i in range(48)],
+            "Volume": [1000.0] * 48,
+        },
+        index=pd.date_range("2026-10-30 00:00", periods=48, freq="1h", tz="Asia/Kolkata"),
+    )
+    monkeypatch.setattr("strategy.trend_following.resample_to_1h", lambda _: htf)
+    real_adx = __import__("strategy.trend_following", fromlist=["adx"]).adx
+
+    def weak_hourly_adx(high, low, close, period=14):
+        if len(close) == len(htf):
+            return pd.Series([12.26] * len(close), index=close.index)
+        return real_adx(high, low, close, period)
+
+    monkeypatch.setattr("strategy.trend_following.adx", weak_hourly_adx)
+    sig = evaluate_trend_following(df, cfg)
+
+    assert sig.direction == "NO TRADE"
+    assert sig.diagnostic_code == "REGIME_1H_WEAK_ADX"
+    assert sig.checklist["trend_1h_aligned"] is True
+    assert sig.checklist["trend_1h_strength"] is False
+    assert sig.checklist["regime_trending"] is False
+
+
 def test_trend_following_rejects_weak_completed_1h_regime(monkeypatch):
     """A directionally aligned but weak 1h trend must not authorize live entries."""
     cfg = make_cfg(use_regime_filter=True, trend_min_1h_adx=22.0)
@@ -130,6 +173,8 @@ def test_trend_following_confirmed_short_signal():
     assert sig.diagnostic_code == "SIGNAL_CONFIRMED"
     assert sig.checklist["trend_15m_aligned"] is True
     assert sig.checklist["trend_1h_aligned"] is True
+    assert sig.checklist["trend_1h_strength"] is True
+    assert sig.checklist["regime_trending"] is True
     assert sig.checklist["pullback_confirmed"] is True
     assert sig.checklist["continuation_candle"] is True
     assert sig.checklist["volume_confirmed"] is True
@@ -153,16 +198,17 @@ def test_trend_following_confirmed_long_signal():
 def test_trend_following_overextended_rejected():
     """Verify that chasing an overextended candle (> 2.5 * ATR from EMA20) is rejected."""
     cfg = make_cfg(session_start="09:00", session_end="23:30")
-    idx = pd.date_range("2026-10-30 07:00", periods=160, freq="5min", tz="Asia/Kolkata")
-    closes = [4100.0 - (i * 0.8) for i in range(160)]
+    periods = 500
+    idx = pd.date_range("2026-10-29 02:00", periods=periods, freq="5min", tz="Asia/Kolkata")
+    closes = [4100.0 - (i * 0.8) for i in range(periods)]
     opens = [c + 0.5 for c in closes]
     highs = [c + 2.0 for c in closes]
     lows = [c - 2.0 for c in closes]
-    vols = [100000.0] * 160
+    vols = [100000.0] * periods
 
     # Dump the last candle far below EMA20 (overextended)
-    closes[159] = closes[158] - 50.0
-    lows[159] = closes[159] - 2.0
+    closes[-1] = closes[-2] - 50.0
+    lows[-1] = closes[-1] - 2.0
 
     df = pd.DataFrame({"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": vols}, index=idx)
     sig = evaluate_trend_following(df, cfg)
@@ -323,8 +369,10 @@ def test_trend_following_confirms_strong_body_momentum_bounce_and_rejects_weak_d
 def test_skip_weekends_filter_and_target_r_2_5():
     """Verify skip_weekends blocks Sat/Sun entries while target_r=2.5 scales cost-adjusted reward."""
     df_sun = create_synthetic_bullish_continuation_df()
-    # Shift timestamps to Sunday 2026-12-06 IST within 12:00-23:30 session
-    sun_idx = pd.date_range("2026-12-06 05:00", periods=len(df_sun), freq="5min", tz="Asia/Kolkata")
+    # Anchor the final bar on Sunday 2026-12-06 20:00 IST so weekend filter applies
+    # while earlier history still warms completed 1h ADX.
+    end = pd.Timestamp("2026-12-06 20:00", tz="Asia/Kolkata")
+    sun_idx = pd.date_range(end=end, periods=len(df_sun), freq="5min")
     df_sun = df_sun.copy()
     df_sun.index = sun_idx
     assert df_sun.index[-1].weekday() == 6
@@ -338,5 +386,76 @@ def test_skip_weekends_filter_and_target_r_2_5():
     sig_allowed = evaluate_trend_following(df_sun, cfg_wknd_allowed)
     assert sig_allowed.direction == "LONG"
     assert sig_allowed.r_multiple >= 2.5
+
+
+def test_trend_following_rejects_misaligned_15m_directional_index(monkeypatch):
+    """Reject setup when 15m EMA stack is still aligned from prior move but +DI/-DI flipped."""
+    cfg = make_cfg(session_start="09:00", session_end="23:30", trend_require_15m_di=True)
+    df = create_synthetic_bearish_continuation_df()
+
+    def fake_di(high, low, close, period=14):
+        idx = close.index
+        adx_s = pd.Series([30.0] * len(idx), index=idx)
+        # Opposing DI for SHORT: +DI > -DI
+        pdi_s = pd.Series([32.0] * len(idx), index=idx)
+        mdi_s = pd.Series([18.0] * len(idx), index=idx)
+        return adx_s, pdi_s, mdi_s
+
+    monkeypatch.setattr("strategy.trend_following.directional_indicators", fake_di)
+    sig = evaluate_trend_following(df, cfg)
+    assert sig.direction == "NO TRADE"
+    assert sig.diagnostic_code == "TREND_15M_DI_MISALIGNED"
+
+
+def test_vwap_ema_strategy_disabled_in_arbitrator():
+    """Verify VWAP_EMA is in disabled_in_portfolio set in the arbitrator.
+
+    This is a regression test for a bug where setting STRATEGY_TYPE=VWAP_EMA in the
+    paper bot configuration would bypass the arbitrator and allow VWAP_EMA trades
+    even though it's marked as disabled_pending_out_of_sample_validation in the
+    arbitrator's disabled_in_portfolio set.
+
+    See: strategy/arbitrator.py:118-124 (disabled_in_portfolio set)
+    See: services.delta_paper_bot.py:390-395 (strategy dispatch via arbitrator)
+    """
+    cfg = make_cfg(session_start="09:00", session_end="23:30")
+
+    # Create synthetic data with trending bearish regime conditions
+    # This would normally be eligible for VWAP_EMA, but it's disabled
+    df = create_synthetic_bearish_continuation_df(continuation_vol=180000.0)
+
+    # Import and call arbitrator directly
+    from strategy.arbitrator import arbitrate_strategies
+    result = arbitrate_strategies(df, cfg)
+
+    # VWAP_EMA should be in the rejected strategies list with STRATEGY_DISABLED_EXPERIMENTAL
+    vwap_rejections = [name for name, reason in result.rejected_strategies if name == "VWAP_EMA"]
+    assert len(vwap_rejections) == 1, "VWAP_EMA should be rejected by arbitrator"
+
+    vwap_signal = result.all_signals.get("VWAP_EMA")
+    assert vwap_signal.direction == "NO TRADE"
+    assert vwap_signal.diagnostic_code == "STRATEGY_DISABLED_EXPERIMENTAL"
+    assert "disabled in portfolio" in vwap_signal.reason.lower()
+
+
+def test_orb_strategy_disabled_in_arbitrator():
+    """Verify ORB is in disabled_in_portfolio set in the arbitrator.
+
+    ORB was also disabled in the arbitrator pending validation.
+    See: strategy/arbitrator.py:118-124
+    """
+    cfg = make_cfg(session_start="09:00", session_end="23:30")
+    df = create_synthetic_bearish_continuation_df(continuation_vol=180000.0)
+
+    from strategy.arbitrator import arbitrate_strategies
+    result = arbitrate_strategies(df, cfg)
+
+    # ORB should be in the rejected strategies list with STRATEGY_DISABLED_EXPERIMENTAL
+    orb_rejections = [name for name, reason in result.rejected_strategies if name == "ORB"]
+    assert len(orb_rejections) == 1, "ORB should be rejected by arbitrator"
+
+    orb_signal = result.all_signals.get("ORB")
+    assert orb_signal.direction == "NO TRADE"
+    assert orb_signal.diagnostic_code == "STRATEGY_DISABLED_EXPERIMENTAL"
 
 

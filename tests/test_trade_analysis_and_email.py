@@ -233,6 +233,7 @@ def test_trade_analysis_journal_lifecycle_analytics_and_csv(tmp_path):
     assert closed_loss["outcome_label"] == "LOSS"
     assert "Fast stop-out (<15m)" in closed_loss["post_trade_review"]
     assert "High fee drag" in closed_loss["post_trade_review"]
+    assert "weak 1h trend (ADX=18.2 < 22.0)" in closed_loss["post_trade_review"]
 
     summary = tj.summarize_performance()
     assert summary["closed_trades"] == 2

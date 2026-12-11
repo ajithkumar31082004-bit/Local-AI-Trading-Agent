@@ -59,7 +59,16 @@ def test_conservative_same_candle_sl_tp_collision():
     lows[26] = 2600.0
 
     df = pd.DataFrame({"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": vols}, index=idx)
-    cfg = ORBSettings(rejection_wick_body_ratio=0.5, retest_tolerance=0.5, max_extension_atr=5.0, session_start="09:00", orb_minutes=15)
+    cfg = ORBSettings(
+        strategy_type="ORB",
+        rejection_wick_body_ratio=0.5,
+        retest_tolerance=0.5,
+        max_extension_atr=5.0,
+        session_start="09:00",
+        orb_minutes=15,
+        orb_require_1h_trend=False,
+        min_signal_quality_score=0.60,
+    )
     result = run_backtest(df, initial_equity=10000.0, cfg=cfg, chart_output_path=None)
 
     assert result.trades == 1
@@ -97,7 +106,16 @@ def test_end_of_day_position_close():
     closes[26] = 2618.0
 
     df = pd.DataFrame({"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": vols}, index=idx)
-    cfg = ORBSettings(rejection_wick_body_ratio=0.5, retest_tolerance=0.5, max_extension_atr=5.0, session_start="09:00", orb_minutes=15)
+    cfg = ORBSettings(
+        strategy_type="ORB",
+        rejection_wick_body_ratio=0.5,
+        retest_tolerance=0.5,
+        max_extension_atr=5.0,
+        session_start="09:00",
+        orb_minutes=15,
+        orb_require_1h_trend=False,
+        min_signal_quality_score=0.60,
+    )
     result = run_backtest(df, initial_equity=10000.0, cfg=cfg, chart_output_path=None)
     assert result.trades == 1
     trade = result.trade_log[0]
@@ -136,7 +154,7 @@ def test_walk_forward_runner_smoke(tmp_path):
             "Volume": [100.0] * 10,
         }, index=idx))
     combined = pd.concat(dfs)
-    cfg = ORBSettings(session_start="09:00", orb_minutes=15)
+    cfg = ORBSettings(strategy_type="ORB", session_start="09:00", orb_minutes=15, orb_require_1h_trend=False, min_signal_quality_score=0.60)
     run_walk_forward(combined, initial_equity=1000.0, cfg=cfg, out_dir=tmp_path)
     assert (tmp_path / "is_equity_curve.html").exists()
     assert (tmp_path / "oos_equity_curve.html").exists()

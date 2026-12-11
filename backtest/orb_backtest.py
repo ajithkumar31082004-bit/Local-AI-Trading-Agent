@@ -282,24 +282,36 @@ def run_backtest(
                         favorable = (c_high - pending_trade["entry"]) if side == "LONG" else (pending_trade["entry"] - c_low)
                         r_achieved = favorable / risk_dist
                         be_trigger = getattr(cfg, "breakeven_trigger_r", 1.0)
+                        trail_mode = str(getattr(cfg, "exit_trail_mode", "LADDER")).upper()
 
-                        # Calibrated 4-stage ladder matching DeltaLiveExecutor within [0, 2.0R] target window:
-                        # Stage 4: +1.8R -> lock +1.30R (reachable prior to +2.0R Take-Profit)
-                        # Stage 3: +1.4R -> lock +0.90R
-                        # Stage 2: +1.0R -> lock +0.40R
-                        # Stage 1: +be_trigger -> Breakeven (+/- 0.10)
-                        if r_achieved >= 1.8 and current_stage < 4:
-                            pending_trade["stage"] = 4
-                            pending_trade["sl"] = round(pending_trade["entry"] + (1.30 * risk_dist), 2) if side == "LONG" else round(pending_trade["entry"] - (1.30 * risk_dist), 2)
-                        elif r_achieved >= 1.4 and current_stage < 3:
-                            pending_trade["stage"] = 3
-                            pending_trade["sl"] = round(pending_trade["entry"] + (0.90 * risk_dist), 2) if side == "LONG" else round(pending_trade["entry"] - (0.90 * risk_dist), 2)
-                        elif r_achieved >= 1.0 and current_stage < 2:
-                            pending_trade["stage"] = 2
-                            pending_trade["sl"] = round(pending_trade["entry"] + (0.40 * risk_dist), 2) if side == "LONG" else round(pending_trade["entry"] - (0.40 * risk_dist), 2)
-                        elif r_achieved >= be_trigger and current_stage < 1:
-                            pending_trade["stage"] = 1
-                            pending_trade["sl"] = round(pending_trade["entry"] + 0.10, 2) if side == "LONG" else round(pending_trade["entry"] - 0.10, 2)
+                        if trail_mode == "PROFIT_LOCK":
+                            lock_trigger = float(getattr(cfg, "profit_lock_trigger_r", 1.5))
+                            lock_r = float(getattr(cfg, "profit_lock_r", 0.75))
+                            if r_achieved >= lock_trigger and current_stage < 4:
+                                pending_trade["stage"] = 4
+                                pending_trade["sl"] = (
+                                    round(pending_trade["entry"] + (lock_r * risk_dist), 2)
+                                    if side == "LONG"
+                                    else round(pending_trade["entry"] - (lock_r * risk_dist), 2)
+                                )
+                        else:
+                            # Calibrated 4-stage ladder matching DeltaLiveExecutor within [0, 2.0R] target window:
+                            # Stage 4: +1.8R -> lock +1.30R (reachable prior to +2.0R Take-Profit)
+                            # Stage 3: +1.4R -> lock +0.90R
+                            # Stage 2: +1.0R -> lock +0.40R
+                            # Stage 1: +be_trigger -> Breakeven (+/- 0.10)
+                            if r_achieved >= 1.8 and current_stage < 4:
+                                pending_trade["stage"] = 4
+                                pending_trade["sl"] = round(pending_trade["entry"] + (1.30 * risk_dist), 2) if side == "LONG" else round(pending_trade["entry"] - (1.30 * risk_dist), 2)
+                            elif r_achieved >= 1.4 and current_stage < 3:
+                                pending_trade["stage"] = 3
+                                pending_trade["sl"] = round(pending_trade["entry"] + (0.90 * risk_dist), 2) if side == "LONG" else round(pending_trade["entry"] - (0.90 * risk_dist), 2)
+                            elif r_achieved >= 1.0 and current_stage < 2:
+                                pending_trade["stage"] = 2
+                                pending_trade["sl"] = round(pending_trade["entry"] + (0.40 * risk_dist), 2) if side == "LONG" else round(pending_trade["entry"] - (0.40 * risk_dist), 2)
+                            elif r_achieved >= be_trigger and current_stage < 1:
+                                pending_trade["stage"] = 1
+                                pending_trade["sl"] = round(pending_trade["entry"] + 0.10, 2) if side == "LONG" else round(pending_trade["entry"] - 0.10, 2)
 
             # If no active trade and past last entry cutoff, skip remaining bars of the day
             if pending_trade is None and ts.time() > last_entry_t:
@@ -322,11 +334,16 @@ def run_backtest(
 
             if can_evaluate:
                 loc = ts_to_iloc[ts]
-                is_htf_swing = (
-                    strat_type.upper() in {"HTF_SWING_BREAKOUT", "HTF_BREAKOUT", "ADAPTIVE", "META", "META_ADAPTIVE", "MULTI", "MULTI_STRATEGY", "PORTFOLIO", "ARBITRATED"}
-                    or getattr(strategy_eval_fn, "__name__", "") == "evaluate_htf_swing_breakout"
+                needs_htf_bars = (
+                    strat_type.upper() in {
+                        "TREND", "TREND_FOLLOWING", "ORB", "ORB_EMA_VOLUME",
+                        "HTF_SWING_BREAKOUT", "HTF_BREAKOUT",
+                        "ADAPTIVE", "META", "META_ADAPTIVE",
+                        "MULTI", "MULTI_STRATEGY", "PORTFOLIO", "ARBITRATED",
+                    }
+                    or getattr(strategy_eval_fn, "__name__", "") in {"evaluate_htf_swing_breakout", "evaluate_trend_following", "evaluate_orb"}
                 )
-                lookback_bars = 900 if is_htf_swing else 300
+                lookback_bars = max(900, int(getattr(cfg, "trend_1h_lookback_candles", 1200))) if needs_htf_bars else 300
                 prefix = df.iloc[max(0, loc - lookback_bars):loc + 1]
                 sig = strategy_eval_fn(prefix, cfg)
                 if sig.direction in {"LONG", "SHORT"} and sig.timestamp == str(ts):

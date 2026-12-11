@@ -1,7 +1,8 @@
 """Comprehensive unit tests for the deterministic ORB + EMA20 + Volume strategy rules."""
 import pandas as pd
 import pytest
-from strategy.orb_ema_volume import evaluate_orb, calculate_cost_adjusted_target
+from indicators.orb_indicators import adx, resample_to_1h
+from strategy.orb_ema_volume import _prepare, evaluate_orb, calculate_cost_adjusted_target
 from config.orb_settings import ORBSettings
 
 
@@ -22,6 +23,9 @@ def make_config(**kwargs):
         "spread_pct_round_trip": 0.02,
         "slippage_pct_round_trip": 0.02,
         "timezone": "Asia/Kolkata",
+        # Unit fixtures are short; HTF ORB gate is covered in dedicated tests.
+        "orb_require_1h_trend": False,
+        "min_signal_quality_score": 0.60,
     }
     defaults.update(kwargs)
     return ORBSettings(**defaults)
@@ -32,6 +36,32 @@ def test_empty_input_is_no_trade():
     assert sig.direction == "NO TRADE"
     assert "no candle" in sig.reason.lower()
     assert sig.checklist["orb_set"] is False
+
+
+def test_prepare_retains_enough_history_for_completed_1h_adx():
+    idx = pd.date_range("2026-01-01 00:30", periods=1200, freq="5min", tz="Asia/Kolkata")
+    closes = [100.0 + i * 0.02 + (i % 7) * 0.1 for i in range(len(idx))]
+    opens = [close - 0.1 if i % 2 else close + 0.1 for i, close in enumerate(closes)]
+    frame = pd.DataFrame(
+        {
+            "Open": opens,
+            "High": [max(open_, close) + 0.4 for open_, close in zip(opens, closes)],
+            "Low": [min(open_, close) - 0.4 for open_, close in zip(opens, closes)],
+            "Close": closes,
+            "Volume": [1000.0 + (i % 20) for i in range(len(idx))],
+        },
+        index=idx,
+    )
+
+    prepared = _prepare(frame, make_config())
+    hourly = resample_to_1h(prepared)
+    hourly_adx = adx(hourly["High"], hourly["Low"], hourly["Close"], 14)
+    hourly_ema50 = hourly["Close"].ewm(span=50, adjust=False, min_periods=1).mean()
+
+    assert len(prepared) == 600
+    assert len(hourly) >= 27
+    assert pd.notna(hourly_adx.iloc[-1])
+    assert pd.notna(hourly_ema50.iloc[-1])
 
 
 def test_before_session_start_is_no_trade():

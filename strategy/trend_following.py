@@ -7,10 +7,14 @@ Rules:
 2. Execution Timeframe (5m):
    - Bullish Setup: 5m price pulls back to 5m EMA20 or structure, holds, and confirms with a bullish rejection/continuation candle.
    - Bearish Setup: 5m price rallies back to 5m EMA20 or structure, holds, and confirms with a bearish rejection/continuation candle.
-3. Risk & Structure:
+3. Higher Timeframe Strength (1h):
+   - Direction must agree with the completed 1h EMA20/EMA50 stack when that gate is enabled.
+   - Completed 1h ADX must be at least trend_min_1h_adx (default 22). A directional
+     EMA stack with ADX below that floor is not a tradable trend.
+4. Risk & Structure:
    - Stop Loss placed beyond pullback swing extreme + ATR buffer.
    - Take Profit calculated for >= 2.0R net after exchange fees, spread, and slippage.
-   - Forbids chasing extended prices (> 2.0 * 5m ATR from EMA20).
+   - Forbids chasing extended prices (> 2.5 * 5m ATR from EMA20).
 4. Trading Hours:
    - Operates throughout active market window (e.g., 09:00 - 23:30 Asia/Kolkata).
 """
@@ -22,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from config.orb_settings import ORBSettings, settings
-from indicators.orb_indicators import add_orb_indicators, ema, atr, adx, resample_to_15m, resample_to_1h
+from indicators.orb_indicators import add_orb_indicators, ema, atr, adx, directional_indicators, resample_to_15m, resample_to_1h
 from strategy.orb_ema_volume import Signal, calculate_cost_adjusted_target
 from risk.position_sizing import estimate_lot_risk
 
@@ -41,6 +45,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
         "not_overextended": False,
         "rr_ok": False,
         "risk_ok": None,
+        "regime_trending": False,
     }
 
     def _no_trade(reason: str, code: str, custom_reasons: Optional[Dict[str, str]] = None) -> Signal:
@@ -163,6 +168,13 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     macro_trend = "LONG" if is_bullish_15m else "SHORT"
     checklist["trend_15m_aligned"] = True
 
+    if macro_trend == "SHORT" and getattr(cfg, "long_only", False):
+        return _no_trade(
+            f"NO TRADE: SHORT signal but long_only mode enabled.",
+            "LONG_ONLY_FILTERED",
+            {"trend_15m_aligned": "LONG_ONLY_FILTERED"},
+        )
+
     # 3a. Higher-timeframe direction guard. Only completed 1h bars are used;
     # the current partial hour must never authorize a 5m/15m entry.
     adx_1h = None
@@ -198,15 +210,28 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
 
     # 3b. Trend strength & overextension filter
     df_15m["ADX"] = adx(df_15m["High"], df_15m["Low"], df_15m["Close"], 14)
+    _, pdi_15m_s, mdi_15m_s = directional_indicators(df_15m["High"], df_15m["Low"], df_15m["Close"], 14)
     adx_15m = float(df_15m["ADX"].iloc[-1]) if pd.notna(df_15m["ADX"].iloc[-1]) else 0.0
+    pdi_15m = float(pdi_15m_s.iloc[-1]) if pd.notna(pdi_15m_s.iloc[-1]) else None
+    mdi_15m = float(mdi_15m_s.iloc[-1]) if pd.notna(mdi_15m_s.iloc[-1]) else None
 
-    # Empirical finding: Long setups in gold require confirmed macro trend strength (ADX >= 24)
-    if macro_trend == "LONG" and adx_15m < 24.0:
+    # Empirical finding: Setups in gold require confirmed 15m trend strength (ADX >= 24)
+    if adx_15m < 24.0:
+        code = "WEAK_BULLISH_TREND_ADX" if macro_trend == "LONG" else "WEAK_BEARISH_TREND_ADX"
         return _no_trade(
-            f"NO TRADE: bullish trend strength insufficient (15m ADX {adx_15m:.1f} < 24.0).",
-            "WEAK_BULLISH_TREND_ADX",
-            {"regime_trending": "WEAK_BULLISH_TREND_ADX"}
+            f"NO TRADE: {macro_trend.lower()} trend strength insufficient (15m ADX {adx_15m:.1f} < 24.0).",
+            code,
+            {"regime_trending": code}
         )
+
+    if getattr(cfg, "trend_require_15m_di", True) and pdi_15m is not None and mdi_15m is not None:
+        di_aligned = (macro_trend == "LONG" and pdi_15m > mdi_15m) or (macro_trend == "SHORT" and mdi_15m > pdi_15m)
+        if not di_aligned:
+            return _no_trade(
+                f"NO TRADE: 15m directional momentum opposes {macro_trend} (+DI={pdi_15m:.1f}, -DI={mdi_15m:.1f}).",
+                "TREND_15M_DI_MISALIGNED",
+                {"regime_trending": "TREND_15M_DI_MISALIGNED"},
+            )
 
     # 3b. Optional detailed regime filter (if explicitly enabled)
     if getattr(cfg, "use_regime_filter", False):
@@ -228,31 +253,38 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
                 "REGIME_FLAT_EMA_SLOPE",
                 {"regime_trending": "REGIME_FLAT_EMA_SLOPE"}
             )
-        checklist["regime_trending"] = True
-    else:
-        checklist["regime_trending"] = True
 
-    # A directionally aligned but weak hourly trend is still a low-quality
-    # regime. Require a completed-hour ADX reading when the detailed regime
-    # filter is enabled; this rejects the prior 20.55 ADX setup. Run this
-    # after the 15m regime checks so existing diagnostics remain specific.
-    if getattr(cfg, "use_regime_filter", False):
-        min_1h_adx = float(getattr(cfg, "trend_min_1h_adx", 22.0))
-        if adx_1h is None:
+    # Completed-hour ADX is required on every trend-following entry. The
+    # optional 15m regime filter above stays opt-in; this floor does not.
+    # ADX 12–20 is a non-trend even when EMA20 and EMA50 are ordered correctly.
+    # Run after the 15m checks so those diagnostics stay specific.
+    min_1h_adx = float(getattr(cfg, "trend_min_1h_adx", 22.0))
+    if not getattr(cfg, "trend_require_1h_alignment", True):
+        htf_window = df_5m.iloc[-trend_1h_lookback:].copy()
+        df_1h = resample_to_1h(htf_window)
+        min_1h_bars = max(1, int(getattr(cfg, "trend_min_completed_1h_bars", 12)))
+        if len(df_1h) < min_1h_bars:
             return _no_trade(
-                "NO TRADE: insufficient completed 1h history for ADX confirmation.",
-                "INSUFFICIENT_1H_ADX",
-                {"trend_1h_strength": "INSUFFICIENT_1H_ADX"},
+                f"NO TRADE: insufficient completed 1h candles for ADX confirmation ({len(df_1h)} < {min_1h_bars}).",
+                "INSUFFICIENT_1H_BARS",
+                {"trend_1h_strength": "INSUFFICIENT_1H_BARS"},
             )
-        if adx_1h < min_1h_adx:
-            return _no_trade(
-                f"NO TRADE: completed 1h trend is too weak (ADX {adx_1h:.1f} < {min_1h_adx:.1f}).",
-                "REGIME_1H_WEAK_ADX",
-                {"trend_1h_strength": "REGIME_1H_WEAK_ADX"},
-            )
-        checklist["trend_1h_strength"] = True
-    else:
-        checklist["trend_1h_strength"] = True
+        adx_1h_series = adx(df_1h["High"], df_1h["Low"], df_1h["Close"], 14)
+        adx_1h = float(adx_1h_series.iloc[-1]) if pd.notna(adx_1h_series.iloc[-1]) else None
+    if adx_1h is None:
+        return _no_trade(
+            "NO TRADE: insufficient completed 1h history for ADX confirmation.",
+            "INSUFFICIENT_1H_ADX",
+            {"trend_1h_strength": "INSUFFICIENT_1H_ADX", "regime_trending": "INSUFFICIENT_1H_ADX"},
+        )
+    if adx_1h < min_1h_adx:
+        return _no_trade(
+            f"NO TRADE: completed 1h trend is too weak (ADX {adx_1h:.1f} < {min_1h_adx:.1f}).",
+            "REGIME_1H_WEAK_ADX",
+            {"trend_1h_strength": "REGIME_1H_WEAK_ADX", "regime_trending": "REGIME_1H_WEAK_ADX"},
+        )
+    checklist["trend_1h_strength"] = True
+    checklist["regime_trending"] = True
 
     # 4. Compute 5m Indicators (EMA20, 20-bar Volume Avg, ATR14)
     df_5m_ind = add_orb_indicators(calc_window, ema_period=20, volume_period=20, atr_period=14)
@@ -309,9 +341,13 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
             return _no_trade("NO TRADE: waiting for confirmed bearish rejection or momentum candle closing in lower range below 5m EMA20.", "REJECTION_NOT_CONFIRMED")
         checklist["continuation_candle"] = True
 
-        # Volume Confirmation: Current bar volume >= 0.8 * 20-bar average
-        if curr_vol < (0.8 * vol_avg):
-            return _no_trade(f"NO TRADE: continuation volume ({curr_vol:,.0f}) below 80% of average ({vol_avg:,.0f}).", "VOLUME_BELOW_THRESHOLD")
+        # Volume Confirmation: current bar must clear configured average multiple (default 1.0x).
+        min_vol_ratio = float(getattr(cfg, "trend_min_vol_ratio", 1.0))
+        if vol_avg <= 0 or curr_vol < (min_vol_ratio * vol_avg):
+            return _no_trade(
+                f"NO TRADE: continuation volume ({curr_vol:,.0f}) below {min_vol_ratio:.2f}x average ({vol_avg:,.0f}).",
+                "VOLUME_BELOW_THRESHOLD",
+            )
         checklist["volume_confirmed"] = True
 
         # Stop loss: beyond recent 5-bar swing and 15m EMA20 support/resistance buffer
@@ -329,8 +365,12 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
             return _no_trade("NO TRADE: waiting for confirmed bullish rejection or momentum candle closing in upper range above 5m EMA20.", "REJECTION_NOT_CONFIRMED")
         checklist["continuation_candle"] = True
 
-        if curr_vol < (0.8 * vol_avg):
-            return _no_trade(f"NO TRADE: continuation volume ({curr_vol:,.0f}) below 80% of average ({vol_avg:,.0f}).", "VOLUME_BELOW_THRESHOLD")
+        min_vol_ratio = float(getattr(cfg, "trend_min_vol_ratio", 1.0))
+        if vol_avg <= 0 or curr_vol < (min_vol_ratio * vol_avg):
+            return _no_trade(
+                f"NO TRADE: continuation volume ({curr_vol:,.0f}) below {min_vol_ratio:.2f}x average ({vol_avg:,.0f}).",
+                "VOLUME_BELOW_THRESHOLD",
+            )
         checklist["volume_confirmed"] = True
 
         recent_low = float(df_5m_ind["Low"].iloc[-5:].min())
@@ -364,6 +404,10 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
 
     # Transparent Signal Quality Score (0.0 to 1.0)
     quality_score = 0.60
+    if adx_1h is not None and adx_1h >= 28.0:
+        quality_score += 0.10
+    elif adx_1h is not None and adx_1h >= 25.0:
+        quality_score += 0.05
     if adx_15m >= 28.0:
         quality_score += 0.15
     elif adx_15m >= 25.0:
@@ -375,6 +419,13 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     if dist_from_ema <= (1.2 * curr_atr):
         quality_score += 0.10
     quality_score = min(1.0, round(quality_score, 2))
+    min_quality = float(getattr(cfg, "min_signal_quality_score", 0.75))
+    if quality_score < min_quality:
+        return _no_trade(
+            f"NO TRADE: signal quality {quality_score:.2f} below minimum {min_quality:.2f}.",
+            "QUALITY_BELOW_MINIMUM",
+            {"rr_ok": "QUALITY_BELOW_MINIMUM"},
+        )
 
     return Signal(
         direction=macro_trend,

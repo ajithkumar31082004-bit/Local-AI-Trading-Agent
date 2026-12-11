@@ -202,6 +202,27 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 "status": "REJECTED",
                 "details": None,
             }
+        if clean_dir == "LONG" and not (stop_loss < entry < take_profit):
+            return {
+                "success": False,
+                "error": f"Invalid LONG price geometry: SL (${stop_loss}) must be below Entry (${entry}) and TP (${take_profit}) above Entry.",
+                "status": "REJECTED",
+                "details": None,
+            }
+        if clean_dir == "SHORT" and not (take_profit < entry < stop_loss):
+            return {
+                "success": False,
+                "error": f"Invalid SHORT price geometry: SL (${stop_loss}) must be above Entry (${entry}) and TP (${take_profit}) below Entry.",
+                "status": "REJECTED",
+                "details": None,
+            }
+        if self.cfg.kill_switch_active:
+            return {
+                "success": False,
+                "error": "CRITICAL: Emergency Kill Switch is ACTIVE. Order execution blocked.",
+                "status": "REJECTED",
+                "details": None,
+            }
         # Defense in depth: direct callers must not bypass the strategy-level
         # completed-1h alignment gate before reaching the live order path.
         ctx = trade_context or {}
@@ -215,6 +236,35 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                     "status": "REJECTED",
                     "details": {"diagnostic_code": "TREND_1H_ALIGNMENT_REQUIRED"},
                 }
+            if checklist.get("trend_1h_strength") is not True:
+                return {
+                    "success": False,
+                    "error": "Live trend-following order rejected: completed 1h ADX strength was not confirmed.",
+                    "status": "REJECTED",
+                    "details": {"diagnostic_code": "TREND_1H_STRENGTH_REQUIRED"},
+                }
+        if strategy_name in {"ORB", "ORB_EMA_VOLUME"} and getattr(self.cfg, "orb_require_1h_trend", True):
+            checklist = ctx.get("checklist") or {}
+            if checklist.get("trend_1h_aligned") is not True or checklist.get("trend_1h_strength") is not True:
+                return {
+                    "success": False,
+                    "error": "Live ORB order rejected: completed 1h trend alignment/strength was not confirmed.",
+                    "status": "REJECTED",
+                    "details": {"diagnostic_code": "ORB_1H_TREND_REQUIRED"},
+                }
+        min_quality = float(getattr(self.cfg, "min_signal_quality_score", 0.75))
+        quality = ctx.get("quality_score")
+        try:
+            quality_f = float(quality) if quality is not None else None
+        except (TypeError, ValueError):
+            quality_f = None
+        if quality_f is not None and quality_f < min_quality:
+            return {
+                "success": False,
+                "error": f"Live order rejected: signal quality {quality_f:.2f} below minimum {min_quality:.2f}.",
+                "status": "REJECTED",
+                "details": {"diagnostic_code": "QUALITY_BELOW_MINIMUM"},
+            }
 
         side = "buy" if clean_dir == "LONG" else "sell"
         audit_ok, audit_msg, details = self.validate_preflight(
@@ -649,8 +699,16 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 target_sl = None
                 target_stage = 0
                 stage_desc = ""
+                trail_mode = str(getattr(self.cfg, "exit_trail_mode", "LADDER")).upper()
 
-                if r_achieved >= 1.8 and current_stage < 4:
+                if trail_mode == "PROFIT_LOCK":
+                    lock_trigger = float(getattr(self.cfg, "profit_lock_trigger_r", 1.5))
+                    lock_r = float(getattr(self.cfg, "profit_lock_r", 0.75))
+                    if r_achieved >= lock_trigger and current_stage < 4:
+                        target_sl = round(entry_price + sign * (lock_r * risk_dist), 2)
+                        target_stage = 4
+                        stage_desc = f"Ratcheted {side_label} Stop-Loss to Lock +{lock_r:.2f}R Profit (${target_sl:.2f})"
+                elif r_achieved >= 1.8 and current_stage < 4:
                     target_sl = round(entry_price + sign * (1.30 * risk_dist), 2)
                     target_stage = 4
                     stage_desc = f"Ratcheted {side_label} Stop-Loss to Lock +1.30R Profit (${target_sl:.2f})"

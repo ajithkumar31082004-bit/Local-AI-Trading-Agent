@@ -31,6 +31,8 @@ def make_cfg(**kwargs):
         "leverage": 100.0,
         "risk_pct": 2.0,
         "max_margin_pct_equity": 50.0,
+        "orb_require_1h_trend": False,
+        "min_signal_quality_score": 0.60,
     }
     defaults.update(kwargs)
     return ORBSettings(**defaults)
