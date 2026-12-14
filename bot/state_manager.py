@@ -141,6 +141,23 @@ class StateManager:
         self._save()
         logger.warning("Trading halted for the rest of the day: %s", reason)
 
+    def halt_all_positions(self) -> None:
+        """Halt all positions for the current trading day."""
+        if not self.state.halted:
+            self.state.halted = True
+            self.state.halt_reason = "session_inactive"
+            self._save()
+            logger.warning("All positions halted: outside trading session")
+
+    def check_and_update_halt(self) -> None:
+        """Check if should halt based on daily caps and stop-on-win."""
+        if self.state.halted:
+            return
+        if self.state.realized_pnl >= settings.max_daily_pnl:
+            self.halt_for_day("daily pnl cap reached")
+        if settings.stop_on_win and self.state.wins > 0:
+            self.halt_for_day("stop-on-win")
+
     def update_open_trade(self, client_order_id: str, **changes: Any) -> None:
         for trade in reversed(self.state.trades):
             if trade.client_order_id == client_order_id:
