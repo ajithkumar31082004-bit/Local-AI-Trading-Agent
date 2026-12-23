@@ -105,7 +105,79 @@ def build_cfg() -> ORBSettings:
     return cfg
 
 
+def _setup_logging() -> None:
+    """Log the bot's INFO lines to the forward log (the launcher had no logging)."""
+    import logging
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def _decision_logger(bot, stop_evt) -> None:
+    """Append one JSON line per evaluation to decision_history.jsonl.
+
+    DeltaPaperBot constructs self.journal but never calls journal.log(), so the
+    bot itself writes no decision history. Poll the dashboard telemetry and
+    emit a line once per completed 5m candle.
+
+    Dedup key is the CANDLE timestamp (last completed 5m bar), not the
+    wall-clock evaluation time: last_evaluation_time is a "%H:%M:%S" string
+    that changes on every poll, which would write a duplicate row every 20s.
+    Each line is written with an explicit flush + fsync so a crash cannot
+    lose the last evaluation, and every error is caught inside the loop so
+    one bad poll cannot kill the thread.
+    """
+    import json
+    from datetime import datetime, timezone
+
+    path = OUT_DIR / "decision_history.jsonl"
+    last_candle = None
+    while not stop_evt.is_set():
+        try:
+            df5 = bot.feed.get_completed_5m_candles()
+            candle_ts = str(df5.index[-1]) if len(df5) else None
+            if candle_ts and candle_ts != last_candle:
+                t = bot.get_dashboard_telemetry()
+                sig = t.get("last_signal") or {}
+                rec = {
+                    "logged_at": datetime.now(timezone.utc).isoformat(),
+                    "candle_ts": candle_ts,
+                    "evaluation_time": t.get("last_evaluation_time"),
+                    "strategy": t.get("active_strategy"),
+                    "readiness_state": t.get("readiness_state"),
+                    "is_ready": t.get("is_ready"),
+                    "market_regime": t.get("market_regime"),
+                    "direction": sig.get("direction"),
+                    "entry": sig.get("entry"),
+                    "sl": sig.get("sl"),
+                    "tp": sig.get("tp"),
+                    "diagnostic_code": sig.get("diagnostic_code"),
+                    "reason": sig.get("reason"),
+                    "rejection_reason": t.get("last_rejection_reason"),
+                    "account": t.get("account"),
+                }
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, default=str) + "\n")
+                    fh.flush()
+                    try:
+                        import os
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                last_candle = candle_ts
+        except Exception as exc:  # never let the logger kill the bot
+            try:
+                print(f"[decision_logger] {type(exc).__name__}: {exc}", flush=True)
+            except Exception:
+                pass
+        stop_evt.wait(20)
+
+
 def main() -> None:
+    _setup_logging()
     cfg = build_cfg()
     print("HTF_SWING_BREAKOUT forward PAPER")
     print(f"  mode={cfg.mode} live_trading_enabled={cfg.live_trading_enabled}")
@@ -125,11 +197,17 @@ def main() -> None:
     bot = DeltaPaperBot(cfg=cfg, broker=broker)
     bot.start(bootstrap_lookback=450)
     print("[RUNNING] Ctrl+C to stop.")
+
+    import threading
+    stop_evt = threading.Event()
+    t = threading.Thread(target=_decision_logger, args=(bot, stop_evt), daemon=True)
+    t.start()
     try:
         import time
         while True:
             time.sleep(5)
     except KeyboardInterrupt:
+        stop_evt.set()
         bot.stop()
         print("Stopped.")
 
