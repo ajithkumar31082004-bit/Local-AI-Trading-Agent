@@ -466,32 +466,35 @@ def test_backtest_independent_fee_gst_and_pnl_reconciliation():
     assert t["entry"] == 3502.0
 
     # 1. Independent Maker/Taker Base Fee Component:
+    # The backtester keeps per-trade P&L at 6 decimals (not $0.01 / 4dp), so
+    # compare against the expectation rounded to 6dp. Rounding the expected
+    # value to 4dp made 0.000702 vs 0.0007 fail rel_tol=1e-3 on a 0.001 XAUT lot.
     entry_val = t["entry"] * cfg.contract_size_xaut * t["lots"]
     exit_val = t["exit"] * cfg.contract_size_xaut * t["lots"]
     expected_entry_fee = entry_val * (cfg.fee_pct_per_side / 100.0)
     expected_exit_fee = exit_val * (cfg.fee_pct_per_side / 100.0)
     expected_base_fee = expected_entry_fee + expected_exit_fee
-    assert math.isclose(t["fee_cost"], round(expected_base_fee, 4), rel_tol=1e-3)
+    assert math.isclose(t["fee_cost"], round(expected_base_fee, 6), rel_tol=1e-3)
 
     # 2. Independent GST (18%) on Transaction Fees:
     expected_gst = expected_base_fee * (cfg.gst_rate_pct / 100.0)
-    assert math.isclose(t["gst_cost"], round(expected_gst, 4), rel_tol=1e-3)
+    assert math.isclose(t["gst_cost"], round(expected_gst, 6), rel_tol=1e-3)
 
     # 3. Independent Spread & Slippage Friction Component:
     expected_spread_cost = entry_val * (cfg.spread_pct_round_trip / 100.0)
     expected_slippage_cost = entry_val * (cfg.slippage_pct_round_trip / 100.0)
     expected_spread_slip = expected_spread_cost + expected_slippage_cost
-    assert math.isclose(t["spread_slip_cost"], round(expected_spread_slip, 4), rel_tol=1e-3)
+    assert math.isclose(t["spread_slip_cost"], round(expected_spread_slip, 6), rel_tol=1e-3)
 
     # 4. Independent Total Friction Reconciliation:
     expected_total_friction = expected_base_fee + expected_gst + expected_spread_slip
-    assert math.isclose(t["total_friction"], round(expected_total_friction, 4), rel_tol=1e-3)
+    assert math.isclose(t["total_friction"], round(expected_total_friction, 6), rel_tol=1e-3)
 
     # 5. Independent Gross and Net PnL Reconciliation:
     contract_qty = t["lots"] * cfg.contract_size_xaut
     gross_pnl = contract_qty * (t["exit"] - t["entry"])
-    assert math.isclose(t["gross_pnl"], round(gross_pnl, 2), rel_tol=1e-3)
-    assert math.isclose(t["pnl_cash"], round(gross_pnl - expected_total_friction, 2), rel_tol=1e-3)
+    assert math.isclose(t["gross_pnl"], round(gross_pnl, 6), rel_tol=1e-3)
+    assert math.isclose(t["pnl_cash"], round(gross_pnl - expected_total_friction, 6), rel_tol=1e-3)
 
 
 def test_multi_day_overnight_position_equity_and_realized_exit_reconciliation():

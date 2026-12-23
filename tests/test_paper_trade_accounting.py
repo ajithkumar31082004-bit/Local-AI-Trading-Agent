@@ -7,7 +7,8 @@ from services.delta_paper_broker import DeltaPaperBroker
 
 def test_paper_broker_micro_lot_accounting_precision(tmp_path):
     """Verify exact 4-decimal precision on 0.001 XAUT micro-lot contracts."""
-    cfg = ORBSettings(symbol="XAUTUSD", mode="PAPER")
+    # apply_gst is pinned explicitly: the default is now True (18% GST on fees).
+    cfg = ORBSettings(symbol="XAUTUSD", mode="PAPER", apply_gst=True)
     state_file = tmp_path / "test_micro_state.json"
     broker = DeltaPaperBroker(cfg=cfg, state_file=str(state_file), initial_equity=10000.0)
 
@@ -41,12 +42,13 @@ def test_paper_broker_micro_lot_accounting_precision(tmp_path):
     assert closed["slippage"] == 0.0016
     assert closed["spread_cost"] == 0.0008
     assert closed["slippage_cost"] == 0.0008
-    assert closed["total_friction"] == 0.0024
+    # Fees 0.0008 + 18% GST 0.0001 + price impact 0.0016 = 0.0025
+    assert closed["total_friction"] == 0.0025
 
     # Gross P&L: (4021.7264 - 4034.77) * 0.001 = -0.0130
     assert closed["gross_pnl"] == -0.0130
-    # Net P&L: -0.0130 - 0.0024 = -0.0154
-    assert closed["net_pnl"] == -0.0154
+    # Net P&L: -0.0130 - 0.0025 = -0.0155
+    assert closed["net_pnl"] == -0.0155
 
 
 def test_paper_broker_cash_conservation_no_double_deduction(tmp_path):
@@ -169,7 +171,8 @@ def test_trade_id_uses_candle_timestamp(tmp_path):
 
 def test_account_summary_four_decimal_precision(tmp_path):
     """Verify that get_account_summary reports equity and balance to 4 decimal places."""
-    cfg = ORBSettings(symbol="XAUTUSD", mode="PAPER")
+    # apply_gst is pinned explicitly: the default is now True (18% GST on fees).
+    cfg = ORBSettings(symbol="XAUTUSD", mode="PAPER", apply_gst=True)
     state_file = tmp_path / "test_summary_precision.json"
     broker = DeltaPaperBroker(cfg=cfg, state_file=str(state_file), initial_equity=10000.0)
 
@@ -188,9 +191,10 @@ def test_account_summary_four_decimal_precision(tmp_path):
     )
 
     summary = broker.get_account_summary()
-    assert summary["equity"] == 9999.9846
-    assert summary["cash_balance"] == 9999.9846
-    assert summary["realized_pnl"] == -0.0154
+    # total_friction 0.0025 (fees 0.0008 + GST 0.0001 + price impact 0.0016)
+    assert summary["equity"] == 9999.9845
+    assert summary["cash_balance"] == 9999.9845
+    assert summary["realized_pnl"] == -0.0155
 
 
 def test_fourteen_day_simulated_ledger_consistency():
