@@ -222,7 +222,10 @@ def test_7_signal_generation_synthetic_data():
     assert event.instrument == "XAUTUSD"
     assert event.winning_signal in ("BUY", "SELL", "NO_SIGNAL")
     assert event.market_regime != "UNKNOWN"
-    assert len(event.sub_strategy_signals) == 6
+    # 7 sub-signals: the six core strategies plus EMA20_CROSSOVER, which is
+    # registered shadow-only in strategy/arbitrator.py (not in any regime's
+    # allowed_strategies, so it is never routed to live/paper selection).
+    assert len(event.sub_strategy_signals) == 7
 
 
 # =============================================================================
