@@ -1,5 +1,5 @@
 """Configuration for the XAUTUSD ORB + EMA20 + Volume assistant."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import os
 from typing import Optional
@@ -116,8 +116,9 @@ class ORBSettings:
     state_path: Path = ROOT / "data" / "orb_risk_state.json"
     journal_path: Path = ROOT / "data" / "orb_journal.sqlite3"
     api_base_url: str = os.getenv("ORB_DELTA_API_BASE_URL", os.getenv("DELTA_EXCHANGE_BASE_URL", "https://api.india.delta.exchange")).rstrip("/").replace("https://india.delta.exchange", "https://api.india.delta.exchange")
-    api_key: str = os.getenv("DELTA_EXCHANGE_API_KEY", "")
-    api_secret: str = os.getenv("DELTA_EXCHANGE_API_SECRET", "")
+    # repr=False: never let print(cfg) / logging / tracebacks expose credentials.
+    api_key: str = field(default_factory=lambda: os.getenv("DELTA_EXCHANGE_API_KEY", ""), repr=False)
+    api_secret: str = field(default_factory=lambda: os.getenv("DELTA_EXCHANGE_API_SECRET", ""), repr=False)
     product_id: int = _int("ORB_DELTA_PRODUCT_ID", 131253)
     ws_base_url: str = os.getenv("DELTA_WS_BASE_URL", "wss://socket.india.delta.exchange")
     request_timeout_seconds: int = _int("DELTA_PUBLIC_TIMEOUT_SECONDS", 10)
