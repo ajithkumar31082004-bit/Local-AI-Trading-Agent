@@ -100,7 +100,12 @@ class ORBSettings:
     taker_fee_pct: float = _float("DELTA_TAKER_FEE_PCT", 0.05)
     gst_rate_pct: float = _float("DELTA_GST_RATE_PCT", 18.0)
     fee_scenario: str = os.getenv("DELTA_FEE_SCENARIO", "MAKER_MAKER").upper()
-    apply_gst: bool = os.getenv("DELTA_APPLY_GST", "false").lower() == "true"
+    # Default ON: Delta Exchange India applies 18% GST on trading fees, so the
+    # live round-trip cost is 0.01% * 2 * 1.18 = 0.0236%. Defaulting this to
+    # false made the backtester ~4 bps cheaper than reality, which matters when
+    # a stepped-SL exit locks only a fraction of a cent at a 0.001 XAUT lot.
+    # Set DELTA_APPLY_GST=false to opt out.
+    apply_gst: bool = os.getenv("DELTA_APPLY_GST", "true").lower() == "true"
     enable_multi_stage_exits: bool = os.getenv("ENABLE_MULTI_STAGE_EXITS", "false").lower() == "true"
     breakeven_trigger_r: float = _float("BREAKEVEN_TRIGGER_R", 1.0)
     exit_trail_mode: str = os.getenv("EXIT_TRAIL_MODE", "LADDER").upper()

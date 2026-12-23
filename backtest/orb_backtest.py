@@ -117,14 +117,17 @@ def _build_backtest_trade_record(
         "tp": pending_trade["tp"],
         "exit": exit_price,
         "lots": lots,
-        "contract_qty": round(contract_qty, 4),
-        "gross_pnl": round(gross_pnl_cash, 2),
-        "fee_cost": round(fee_cost_per_lot * lots, 4),
-        "gst_cost": round(gst_cost_per_lot * lots, 4),
-        "spread_slip_cost": round(spread_slip_cost * lots, 4),
-        "total_friction": round(total_friction, 4),
-        "r": round(net_r, 4),
-        "pnl_cash": round(pnl_cash, 2),
+        "contract_qty": round(contract_qty, 6),
+        # P&L fields are kept at full precision: at a 0.001 XAUT lot a single
+        # trade can be worth well under a cent, so rounding to $0.01 destroys
+        # the result. Only the display layer should round.
+        "gross_pnl": round(gross_pnl_cash, 6),
+        "fee_cost": round(fee_cost_per_lot * lots, 6),
+        "gst_cost": round(gst_cost_per_lot * lots, 6),
+        "spread_slip_cost": round(spread_slip_cost * lots, 6),
+        "total_friction": round(total_friction, 6),
+        "r": round(net_r, 6),
+        "pnl_cash": round(pnl_cash, 6),
         "exit_reason": exit_reason,
     }
     return record, pnl_cash, net_r
@@ -393,8 +396,8 @@ def run_backtest(
 
         curve.append({
             "date": str(day),
-            "equity": round(equity, 2),
-            "daily_r": round(day_r, 4),
+            "equity": round(equity, 6),
+            "daily_r": round(day_r, 6),
         })
 
     # Record any unclosed open position at the end of the backtest replay
@@ -424,7 +427,10 @@ def run_backtest(
     sum_wins = sum(wins)
     sum_losses = abs(sum(losses))
     profit_factor = (sum_wins / sum_losses) if sum_losses > 0 else (float("inf") if sum_wins > 0 else 0.0)
-    net_pnl = round(equity - float(initial_equity), 2)
+    # Kept at full precision: on a $5.66 account with a 0.001 XAUT lot a whole
+    # split can be worth less than a cent. Rounding here is what previously
+    # turned a +0.06R OOS split into a reported "$+0.0000".
+    net_pnl = round(equity - float(initial_equity), 6)
 
     # Compute max drawdown in R terms
     cum_r = 0.0
@@ -448,11 +454,11 @@ def run_backtest(
         trades=len(trades),
         skipped_days=skipped_days,
         win_rate_pct=round(win_rate, 2),
-        average_r=round(avg_r, 4),
+        average_r=round(avg_r, 6),
         profit_factor=round(profit_factor, 2) if profit_factor != float("inf") else 999.0,
         max_drawdown_pct=round(max_drawdown, 2),
         longest_losing_streak=longest_losing_streak,
-        total_r=round(sum(r_multiples), 4),
+        total_r=round(sum(r_multiples), 6),
         net_pnl=net_pnl,
         equity_curve=curve,
         trade_log=trades,
