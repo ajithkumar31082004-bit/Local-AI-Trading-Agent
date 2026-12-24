@@ -76,7 +76,15 @@ def _build_post_trade_review(
     ema20_15m = _safe_float(snapshot.get("ema20_15m"))
     adx_1h = _safe_float(snapshot.get("adx_1h"))
     ext_atr = _safe_float(snapshot.get("extension_atr"))
-    vol_ratio = _safe_float(snapshot.get("volume_ratio"))
+    # Volume ratios are timeframe-labelled. The 5m ratio is the one the entry
+    # gate actually compares against trend_min_vol_ratio; the 15m/1h ratios are
+    # context only. Fall back to the legacy unlabelled key for old records.
+    vol_ratio_5m = _safe_float(snapshot.get("volume_ratio_5m"))
+    if vol_ratio_5m is None:
+        vol_ratio_5m = _safe_float(snapshot.get("volume_ratio"))
+    vol_ratio_15m = _safe_float(snapshot.get("volume_ratio_15m"))
+    vol_ratio_1h = _safe_float(snapshot.get("volume_ratio_1h"))
+    vol_ratio = vol_ratio_5m
 
     why_reasons: List[str] = []
     if outcome_label == "LOSS":
@@ -92,7 +100,7 @@ def _build_post_trade_review(
         if ext_atr is not None and abs(ext_atr) >= 1.5:
             why_reasons.append(f"chased extended entry ({abs(ext_atr):.2f} ATR from EMA)")
         if vol_ratio is not None and vol_ratio < 1.0:
-            why_reasons.append(f"below-average entry volume ({vol_ratio:.2f}x < 1.0x)")
+            why_reasons.append(f"below-average 5m entry volume ({vol_ratio:.2f}x < 1.0x)")
         min_1h_adx = float(getattr(settings, "trend_min_1h_adx", 22.0))
         if adx_1h is not None and adx_1h < min_1h_adx:
             why_reasons.append(f"weak 1h trend (ADX={adx_1h:.1f} < {min_1h_adx:.1f})")
@@ -120,7 +128,7 @@ def _build_post_trade_review(
         if adx_1h is not None and adx_1h >= 22.0:
             why_reasons.append(f"strong 1h trend (ADX={adx_1h:.1f})")
         if vol_ratio is not None and vol_ratio >= 1.0:
-            why_reasons.append(f"confirmed volume ({vol_ratio:.2f}x)")
+            why_reasons.append(f"confirmed 5m volume ({vol_ratio:.2f}x)")
         if ext_atr is not None and abs(ext_atr) <= 1.2:
             why_reasons.append(f"disciplined non-extended entry ({abs(ext_atr):.2f} ATR)")
         if not why_reasons:
@@ -128,7 +136,7 @@ def _build_post_trade_review(
         parts.append("Why WIN: " + "; ".join(why_reasons) + ".")
 
     diag_bits = []
-    for key in ("adx_1h", "volume_ratio", "extension_atr", "atr_15m"):
+    for key in ("adx_1h", "volume_ratio_5m", "volume_ratio_15m", "volume_ratio_1h", "extension_atr", "atr_15m"):
         if snapshot.get(key) is not None:
             diag_bits.append(f"{key}={snapshot[key]}")
     if diag_bits:

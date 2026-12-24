@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 
-from indicators.orb_indicators import add_orb_indicators, adx, atr, resample_to_15m, resample_to_1h
+from indicators.orb_indicators import add_orb_indicators, adx, atr, resample_to_15m, resample_to_1h, htf_1h_context
 from journal.orb_journal import send_email_alert, send_telegram_alert
 from journal.trade_analysis import (
     TradeAnalysisJournal,
@@ -65,22 +65,30 @@ def extract_trade_context(
                         snapshot["atr_15m"] = round(a15, 4)
                         snapshot["extension_atr"] = round((c15 - e15) / a15, 3)
                     if va15 > 0:
-                        snapshot["volume_ratio"] = round(float(ohlcv_15m["Volume"].iloc[-1]) / va15, 3)
+                        snapshot["volume_ratio_15m"] = round(float(ohlcv_15m["Volume"].iloc[-1]) / va15, 3)
                     if ph32 > 0:
                         snapshot["prior_high_32"] = round(ph32, 4)
 
-                # Keep the diagnostic aligned with the strategy: exclude the
-                # still-forming 1h bucket from all higher-timeframe values.
+                # Keep the diagnostic aligned with the strategy: one shared helper
+                # with the same lookback the gate uses (trend_1h_lookback_candles,
+                # default 1200) so trend_1h_strength and the post-trade review
+                # cannot disagree on the same candle.
+                from config.orb_settings import settings as _cfg_settings
+                lookback = int(getattr(_cfg_settings, "trend_1h_lookback_candles", 1200))
+                htf = htf_1h_context(src, lookback)
+                if htf["bars_1h"] >= 30:
+                    snapshot["close_1h"] = round(htf["close_1h"], 4)
+                    snapshot["ema20_1h"] = round(htf["ema20_1h"], 4)
+                    snapshot["ema50_1h"] = round(htf["ema50_1h"], 4)
+                    if htf["adx_1h"] is not None:
+                        snapshot["adx_1h"] = round(htf["adx_1h"], 2)
+                # 1h volume ratio, labelled explicitly by timeframe.
                 ohlcv_1h = resample_to_1h(src[["Open", "High", "Low", "Close", "Volume"]])
-                if len(ohlcv_1h) >= 30:
-                    ema20_1h = ohlcv_1h["Close"].ewm(span=20, adjust=False).mean()
-                    ema50_1h = ohlcv_1h["Close"].ewm(span=50, adjust=False).mean()
-                    adx_1h = adx(ohlcv_1h["High"], ohlcv_1h["Low"], ohlcv_1h["Close"], 14)
-                    snapshot["close_1h"] = round(float(ohlcv_1h["Close"].iloc[-1]), 4)
-                    snapshot["ema20_1h"] = round(float(ema20_1h.iloc[-1]), 4)
-                    snapshot["ema50_1h"] = round(float(ema50_1h.iloc[-1]), 4)
-                    if pd.notna(adx_1h.iloc[-1]):
-                        snapshot["adx_1h"] = round(float(adx_1h.iloc[-1]), 2)
+                if len(ohlcv_1h) >= 2:
+                    v1h = ohlcv_1h["Volume"].astype(float)
+                    prior1h = v1h.shift(1).rolling(20, min_periods=5).mean().iloc[-1]
+                    if pd.notna(prior1h) and prior1h > 0:
+                        snapshot["volume_ratio_1h"] = round(float(v1h.iloc[-1] / prior1h), 3)
         except Exception:
             pass
 

@@ -144,6 +144,32 @@ class ORBSettings:
         """Backward-compatible alias for mode to satisfy legacy scripts, CI workflows, and UI."""
         return self.mode
 
+    def to_safe_dict(self) -> dict:
+        """Return a dict of settings with credentials redacted.
+
+        repr=False only protects print(cfg); dataclasses.asdict() and any
+        structured logger would still dump api_key/api_secret. Use this
+        helper (or redact_settings) wherever a dict of settings is serialized.
+        """
+        from dataclasses import asdict as _asdict
+
+        data = _asdict(self)
+        for key in _SECRET_FIELD_NAMES:
+            if key in data:
+                data[key] = "***REDACTED***" if data[key] else ""
+        return data
+
+
+_SECRET_FIELD_NAMES = ("api_key", "api_secret")
+
+
+def redact_settings(data: dict) -> dict:
+    """Redact credential fields in any settings dict (in place, returned)."""
+    for key in _SECRET_FIELD_NAMES:
+        if key in data:
+            data[key] = "***REDACTED***" if data[key] else ""
+    return data
+
 
 def validate_settings(cfg: ORBSettings) -> None:
     """Strictly validate trading mode configuration without silent fallbacks."""
@@ -166,6 +192,14 @@ def validate_settings(cfg: ORBSettings) -> None:
             raise ConfigurationError(
                 "LIVE trading mode requested but LIVE_TRADING_ENABLED is false. "
                 "Refusing to execute live orders."
+            )
+        # Fail fast on a malformed endpoint before any order is attempted.
+        # The exchange itself enforces the API-key IP whitelist (HTTP 401
+        # ip_not_whitelisted_for_api_key); this only catches a blank/non-TLS URL.
+        if not str(getattr(cfg, "api_base_url", "")).startswith("https://"):
+            raise ConfigurationError(
+                "LIVE trading mode requires an https:// api_base_url, got "
+                f"'{getattr(cfg, 'api_base_url', '')}'."
             )
 
     if getattr(cfg, "paper_initial_equity", 10000.0) <= 0:

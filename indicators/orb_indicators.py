@@ -252,3 +252,43 @@ def add_orb_indicators(frame: pd.DataFrame, ema_period: int = 20,
     out["VolumeAvg20Prior"] = prior_volume_average(out["Volume"], volume_period)
     out["ATR"] = atr(out["High"], out["Low"], out["Close"], atr_period)
     return out
+
+
+def htf_1h_context(
+    df_5m: pd.DataFrame,
+    lookback_candles: int = 1200,
+    resample_fn=None,
+    adx_fn=None,
+) -> Dict[str, Any]:
+    """Single source of truth for the completed-1h context used by gates AND diagnostics.
+
+    Both the strategy gate (trend_1h_strength) and the trade-context snapshot must
+    call this with the same lookback so they cannot disagree on the same candle.
+    Returns adx_1h, ema20_1h, ema50_1h, close_1h and the completed-1h bar count.
+    resample_fn / adx_fn let callers pass the module-level functions their tests
+    patch, so the helper and the gate stay on the same code path.
+    """
+    _resample = resample_fn or resample_to_1h
+    _adx = adx_fn or adx
+    out: Dict[str, Any] = {
+        "adx_1h": None,
+        "ema20_1h": None,
+        "ema50_1h": None,
+        "close_1h": None,
+        "bars_1h": 0,
+        "lookback_candles": int(lookback_candles),
+    }
+    if df_5m is None or df_5m.empty:
+        return out
+    window = df_5m.iloc[-int(lookback_candles):] if len(df_5m) > int(lookback_candles) else df_5m
+    df_1h = _resample(window)
+    out["bars_1h"] = int(len(df_1h))
+    if df_1h.empty:
+        return out
+    out["close_1h"] = float(df_1h["Close"].iloc[-1])
+    out["ema20_1h"] = float(df_1h["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-1])
+    out["ema50_1h"] = float(df_1h["Close"].ewm(span=50, adjust=False, min_periods=1).mean().iloc[-1])
+    adx_series = _adx(df_1h["High"], df_1h["Low"], df_1h["Close"], 14)
+    if pd.notna(adx_series.iloc[-1]):
+        out["adx_1h"] = float(adx_series.iloc[-1])
+    return out

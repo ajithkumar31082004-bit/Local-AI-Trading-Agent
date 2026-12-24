@@ -102,6 +102,11 @@ def build_cfg() -> ORBSettings:
     object.__setattr__(cfg, "long_only", False)
     object.__setattr__(cfg, "state_path", OUT_DIR / "orb_risk_state.json")
     object.__setattr__(cfg, "journal_path", OUT_DIR / "orb_journal.sqlite3")
+    # Startup assertion: .env flags must never silently mute HTF (long-only).
+    assert cfg.short_only is False, "HTF_SWING_BREAKOUT is long-only; short_only must be False"
+    assert cfg.long_only is False, "long_only is a TREND_FOLLOWING flag; HTF ignores it"
+    assert cfg.strategy_type == "HTF_SWING_BREAKOUT"
+    assert cfg.mode == "PAPER" and cfg.live_trading_enabled is False
     return cfg
 
 

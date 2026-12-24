@@ -396,6 +396,7 @@ class DeltaPaperBot:
 
         if sig.direction not in {"LONG", "SHORT"}:
             self._last_rejection_reason = sig.reason or "No trade setup detected on completed candle."
+            self._journal_signal("skipped_setup", sig)
             return sig
 
         # Confirmed Entry Setup! Size position with risk engine
@@ -405,6 +406,7 @@ class DeltaPaperBot:
         if not sizing.approved:
             self._last_rejection_reason = f"Sizing rejected: {sizing.reason}"
             logger.warning("Trade signal rejected by sizing engine: %s", sizing.reason)
+            self._journal_signal("sizing_rejected", sig)
             return sig
 
         # PRE-FLIGHT CENTRAL SIZING GUARD CHECK (Phase 3.23)
@@ -440,11 +442,28 @@ class DeltaPaperBot:
                 f"Simulated {sig.direction} Opened @ ${pos['entry_price']:.2f} ({sizing.lots} lots) "
                 f"[SL: ${sig.sl:.2f}, TP: ${sig.tp:.2f}, Strategy: {pos['strategy_name']}]",
             )
+            self._journal_signal("paper_fill", sig)
             self._last_rejection_reason = f"Active Position: {sig.direction} {sizing.lots} lots opened."
         else:
             self._last_rejection_reason = f"Broker rejected entry: {msg}"
 
         return sig
+
+    def _journal_signal(self, event_type: str, sig: Any) -> None:
+        """Write the evaluation to ORBJournal (sqlite + decision_history.jsonl).
+
+        The bot constructs self.journal but previously never called log(), so
+        decision_history.jsonl was only produced by the launcher's polling
+        thread. This writes it directly on every evaluation, so the journal is
+        complete even when the bot runs without that launcher.
+        """
+        if self.journal is None:
+            return
+        try:
+            payload = sig.to_dict() if hasattr(sig, "to_dict") else dict(sig or {})
+            self.journal.log(event_type, payload, symbol=self.cfg.symbol, send_telegram=False)
+        except Exception as exc:  # journaling must never break the evaluation loop
+            logger.warning("Journal write failed: %s", exc)
 
     def _log_event(self, category: str, message: str) -> None:
         """Append to in-memory audit log (capped at 100 entries)."""

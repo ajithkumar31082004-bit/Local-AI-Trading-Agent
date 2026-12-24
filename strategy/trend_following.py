@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from config.orb_settings import ORBSettings, settings
-from indicators.orb_indicators import add_orb_indicators, ema, atr, adx, directional_indicators, resample_to_15m, resample_to_1h
+from indicators.orb_indicators import add_orb_indicators, ema, atr, adx, directional_indicators, resample_to_15m, resample_to_1h, htf_1h_context
 from strategy.orb_ema_volume import Signal, calculate_cost_adjusted_target
 from risk.position_sizing import estimate_lot_risk
 
@@ -177,24 +177,24 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
 
     # 3a. Higher-timeframe direction guard. Only completed 1h bars are used;
     # the current partial hour must never authorize a 5m/15m entry.
-    adx_1h = None
+    # One shared helper (htf_1h_context) feeds both this gate and the trade
+    # context snapshot, so the gate and the post-trade review can never
+    # disagree on the same candle.
+    htf = htf_1h_context(df_5m, trend_1h_lookback, resample_fn=resample_to_1h, adx_fn=adx)
+    adx_1h = htf["adx_1h"]
+    ema20_1h = htf["ema20_1h"]
+    ema50_1h = htf["ema50_1h"]
     if getattr(cfg, "trend_require_1h_alignment", True):
-        htf_window = df_5m.iloc[-trend_1h_lookback:].copy()
-        df_1h = resample_to_1h(htf_window)
         min_1h_bars = max(1, int(getattr(cfg, "trend_min_completed_1h_bars", 12)))
-        if len(df_1h) < min_1h_bars:
+        if htf["bars_1h"] < min_1h_bars:
             return _no_trade(
-                f"NO TRADE: insufficient completed 1h candles for trend confirmation ({len(df_1h)} < {min_1h_bars}).",
+                f"NO TRADE: insufficient completed 1h candles for trend confirmation ({htf['bars_1h']} < {min_1h_bars}).",
                 "INSUFFICIENT_1H_BARS",
                 {"trend_1h_aligned": "INSUFFICIENT_1H_BARS"},
             )
 
         # Use a bounded EMA for the directional gate. The minimum-bar setting
         # prevents this from being evaluated during the first few hourly bars.
-        ema20_1h = df_1h["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-1]
-        ema50_1h = df_1h["Close"].ewm(span=50, adjust=False, min_periods=1).mean().iloc[-1]
-        adx_1h_series = adx(df_1h["High"], df_1h["Low"], df_1h["Close"], 14)
-        adx_1h = float(adx_1h_series.iloc[-1]) if pd.notna(adx_1h_series.iloc[-1]) else None
         htf_aligned = (
             (macro_trend == "LONG" and ema20_1h > ema50_1h)
             or (macro_trend == "SHORT" and ema20_1h < ema50_1h)
@@ -260,17 +260,13 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     # Run after the 15m checks so those diagnostics stay specific.
     min_1h_adx = float(getattr(cfg, "trend_min_1h_adx", 22.0))
     if not getattr(cfg, "trend_require_1h_alignment", True):
-        htf_window = df_5m.iloc[-trend_1h_lookback:].copy()
-        df_1h = resample_to_1h(htf_window)
         min_1h_bars = max(1, int(getattr(cfg, "trend_min_completed_1h_bars", 12)))
-        if len(df_1h) < min_1h_bars:
+        if htf["bars_1h"] < min_1h_bars:
             return _no_trade(
-                f"NO TRADE: insufficient completed 1h candles for ADX confirmation ({len(df_1h)} < {min_1h_bars}).",
+                f"NO TRADE: insufficient completed 1h candles for ADX confirmation ({htf['bars_1h']} < {min_1h_bars}).",
                 "INSUFFICIENT_1H_BARS",
                 {"trend_1h_strength": "INSUFFICIENT_1H_BARS"},
             )
-        adx_1h_series = adx(df_1h["High"], df_1h["Low"], df_1h["Close"], 14)
-        adx_1h = float(adx_1h_series.iloc[-1]) if pd.notna(adx_1h_series.iloc[-1]) else None
     if adx_1h is None:
         return _no_trade(
             "NO TRADE: insufficient completed 1h history for ADX confirmation.",
@@ -299,6 +295,25 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
     curr_ema20 = float(curr_bar["EMA20"])
     curr_atr = float(curr_bar["ATR"]) if pd.notna(curr_bar["ATR"]) else 2.0
     vol_avg = float(curr_bar["VolumeAvg20Prior"]) if pd.notna(curr_bar["VolumeAvg20Prior"]) else 0.0
+    # Volume ratios are labelled by timeframe so an alert can never show a 15m
+    # ratio next to a 5m gate threshold and look like a contradiction.
+    vol_ratio_5m = (curr_vol / vol_avg) if vol_avg > 0 else 0.0
+    vol_ratio_15m = None
+    vol_ratio_1h = None
+    try:
+        if len(df_15m) >= 2:
+            v15 = df_15m["Volume"].astype(float)
+            prior15 = v15.shift(1).rolling(20, min_periods=5).mean().iloc[-1]
+            if pd.notna(prior15) and prior15 > 0:
+                vol_ratio_15m = float(v15.iloc[-1] / prior15)
+        df_1h_vol = resample_to_1h(df_5m)
+        if len(df_1h_vol) >= 2:
+            v1h = df_1h_vol["Volume"].astype(float)
+            prior1h = v1h.shift(1).rolling(20, min_periods=5).mean().iloc[-1]
+            if pd.notna(prior1h) and prior1h > 0:
+                vol_ratio_1h = float(v1h.iloc[-1] / prior1h)
+    except Exception:
+        pass
 
     # 5. Overextension Filter: Do not enter if price is stretched > 2.5 * ATR from EMA20
     dist_from_ema = abs(curr_close - curr_ema20)
@@ -349,6 +364,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
                 "VOLUME_BELOW_THRESHOLD",
             )
         checklist["volume_confirmed"] = True
+        volume_detail = f"5m {vol_ratio_5m:.2f}x >= {min_vol_ratio:.2f}x"
 
         # Stop loss: beyond recent 5-bar swing and 15m EMA20 support/resistance buffer
         recent_high = float(df_5m_ind["High"].iloc[-5:].max())
@@ -372,6 +388,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
                 "VOLUME_BELOW_THRESHOLD",
             )
         checklist["volume_confirmed"] = True
+        volume_detail = f"5m {vol_ratio_5m:.2f}x >= {min_vol_ratio:.2f}x"
 
         recent_low = float(df_5m_ind["Low"].iloc[-5:].min())
         min_stop_dist = getattr(cfg, "min_stop_distance_atr", 1.0) * curr_atr
@@ -427,6 +444,12 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
             {"rr_ok": "QUALITY_BELOW_MINIMUM"},
         )
 
+    reasons = {k: "PASSED" for k in checklist.keys() if k != "risk_ok"}
+    # Print the actual threshold each gate compared against, so the alert can
+    # never show a passing gate next to a failing indicator number.
+    reasons["trend_1h_strength"] = f"PASSED (1h ADX {adx_1h:.1f} >= {min_1h_adx:.1f})"
+    reasons["volume_confirmed"] = f"PASSED ({volume_detail})"
+    reasons["regime_trending"] = f"PASSED (15m ADX {adx_15m:.1f} >= 24.0)"
     return Signal(
         direction=macro_trend,
         entry=round(curr_close, 4),
@@ -437,7 +460,7 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
         checklist=checklist.copy(),
         timestamp=str(now),
         diagnostic_code="SIGNAL_CONFIRMED",
-        checklist_reasons={k: "PASSED" for k in checklist.keys() if k != "risk_ok"},
+        checklist_reasons=reasons,
         strategy_name="TREND_FOLLOWING",
         quality_score=quality_score,
     )
