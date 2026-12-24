@@ -793,3 +793,84 @@ def test_live_executor_marketable_limit_entry_applies_slippage_cushion_safely(tm
     assert sent_payloads[1]["limit_price"] == "3998.00"
 
 
+
+
+def test_manage_open_positions_handles_none_target_sl_without_typeerror(tmp_path, monkeypatch, caplog):
+    """Regression: a LONG with no ratchet stage reached must not crash on None comparison.
+
+    The old one-liner evaluated `None > current_sl + 0.05` for size > 0, raising
+    "'>' not supported between instances of 'NoneType' and 'float'" every poll.
+    """
+    import logging
+
+    cfg = ORBSettings(
+        mode="LIVE",
+        live_trading_acknowledged="YES",
+        api_key="real_key",
+        api_secret="real_secret",
+        enable_multi_stage_exits=True,
+        breakeven_trigger_r=0.8,
+        journal_path=tmp_path / "orb_journal.sqlite3",
+        state_path=tmp_path / "orb_risk_state.json",
+    )
+    client = DeltaExchangeClient(api_key="real_key", api_secret="real_secret")
+    executor = DeltaLiveExecutor(cfg=cfg, client=client)
+
+    # LONG: size > 0, entry 3646.24, SL 3633.56; price barely moved -> r_achieved < 0.8
+    monkeypatch.setattr(
+        executor.account_service,
+        "_fetch_open_positions",
+        lambda product_id: {"success": True, "result": [{"size": 2, "entry_price": 3646.24}]},
+    )
+    monkeypatch.setattr(
+        executor.account_service,
+        "_fetch_open_orders",
+        lambda product_id: {
+            "success": True,
+            "result": [
+                {
+                    "id": "SL_1",
+                    "side": "sell",
+                    "stop_order_type": "stop_loss_order",
+                    "stop_price": 3633.56,
+                    "order_type": "stop_order",
+                }
+            ],
+        },
+    )
+
+    with caplog.at_level(logging.WARNING, logger="services.delta_live_executor"):
+        result = executor.manage_open_positions(current_price=3646.50)
+
+    assert result is None
+    assert "Error during open position management" not in caplog.text
+    assert "NoneType" not in caplog.text
+
+    # SHORT path: size < 0, target_sl None must also be safe.
+    caplog.clear()
+    monkeypatch.setattr(
+        executor.account_service,
+        "_fetch_open_positions",
+        lambda product_id: {"success": True, "result": [{"size": -2, "entry_price": 3646.24}]},
+    )
+    monkeypatch.setattr(
+        executor.account_service,
+        "_fetch_open_orders",
+        lambda product_id: {
+            "success": True,
+            "result": [
+                {
+                    "id": "SL_2",
+                    "side": "buy",
+                    "stop_order_type": "stop_loss_order",
+                    "stop_price": 3658.90,
+                    "order_type": "stop_order",
+                }
+            ],
+        },
+    )
+    with caplog.at_level(logging.WARNING, logger="services.delta_live_executor"):
+        result_short = executor.manage_open_positions(current_price=3646.00)
+
+    assert result_short is None
+    assert "Error during open position management" not in caplog.text

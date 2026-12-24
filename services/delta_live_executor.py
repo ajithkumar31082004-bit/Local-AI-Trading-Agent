@@ -725,7 +725,15 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                     target_stage = 1
                     stage_desc = f"Ratcheted {side_label} Stop-Loss to Breakeven (${target_sl:.2f})"
 
-                sl_tightened = (target_sl > current_sl + 0.05) if size > 0 else (target_sl < current_sl - 0.05) if target_sl is not None else False
+                # Guard target_sl BEFORE comparing: for a LONG (size > 0) the old
+                # one-liner evaluated `None > current_sl + 0.05` whenever no
+                # ratchet stage was reached, raising TypeError every poll.
+                if target_sl is None:
+                    sl_tightened = False
+                elif size > 0:
+                    sl_tightened = target_sl > current_sl + 0.05
+                else:
+                    sl_tightened = target_sl < current_sl - 0.05
                 if target_sl is not None and (sl_tightened or current_stage < target_stage):
                     is_limit_stop = str(stop_order.get("order_type") or "").lower() in ("stop_limit_order", "limit_order")
                     new_limit = round(target_sl - sign * 0.05, 2) if is_limit_stop else None
