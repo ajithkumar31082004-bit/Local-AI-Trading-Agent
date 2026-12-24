@@ -76,3 +76,17 @@ Desktop.ini
 .gradle/
 *.apk
 *.aab
+
+# env backups (never commit)
+.env.bak.*
+my-bot/.env
+
+# env files & runtime data (never tracked)
+.env.*
+!.env.example
+data/*.log
+data/*.jsonl
+data/*.bak*
+data/*.sqlite3-*
+data/backups_phase3_final/
+streamlit.log
