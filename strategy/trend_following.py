@@ -279,6 +279,13 @@ def evaluate_trend_following(frame: pd.DataFrame, cfg: ORBSettings = settings) -
             "REGIME_1H_WEAK_ADX",
             {"trend_1h_strength": "REGIME_1H_WEAK_ADX", "regime_trending": "REGIME_1H_WEAK_ADX"},
         )
+    max_1h_adx = float(getattr(cfg, "trend_max_1h_adx", 0.0) or 0.0)
+    if max_1h_adx > 0 and adx_1h > max_1h_adx:
+        return _no_trade(
+            f"NO TRADE: completed 1h trend is already overextended (ADX {adx_1h:.1f} > {max_1h_adx:.1f}).",
+            "REGIME_1H_OVEREXTENDED_ADX",
+            {"trend_1h_strength": "REGIME_1H_OVEREXTENDED_ADX", "regime_trending": "REGIME_1H_OVEREXTENDED_ADX"},
+        )
     checklist["trend_1h_strength"] = True
     checklist["regime_trending"] = True
 
