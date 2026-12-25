@@ -8,6 +8,7 @@ from strategies.moving_average import MovingAverageCrossoverStrategy
 from strategies.rsi_strategy import RSIStrategy
 from strategies.trend_following import TrendFollowingStrategy
 from strategies.custom_strategy import CustomStrategy
+from strategies.ema20_crossover import EMA20CrossoverStrategy
 
 
 class SignalEngine:
@@ -16,6 +17,7 @@ class SignalEngine:
     def __init__(self):
         self._strategies: Dict[str, BaseStrategy] = {
             "Moving Average Crossover": MovingAverageCrossoverStrategy(),
+            "EMA 20 Crossover (Reverse & Trail)": EMA20CrossoverStrategy(),
             "RSI Confirmation": RSIStrategy(),
             "Multi-Factor Trend Following": TrendFollowingStrategy(),
             "Custom Flexible Strategy": CustomStrategy(),

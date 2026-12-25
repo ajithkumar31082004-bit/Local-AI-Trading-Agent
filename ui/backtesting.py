@@ -10,6 +10,7 @@ from strategies.moving_average import MovingAverageCrossoverStrategy
 from strategies.rsi_strategy import RSIStrategy
 from strategies.trend_following import TrendFollowingStrategy
 from strategies.custom_strategy import CustomStrategy
+from strategies.ema20_crossover import EMA20CrossoverStrategy
 
 
 def render_backtesting(data_provider: BaseMarketDataProvider):
@@ -21,17 +22,59 @@ def render_backtesting(data_provider: BaseMarketDataProvider):
     with col_strat:
         strat_choice = st.selectbox(
             "Select Strategy",
-            ["Moving Average Crossover", "RSI Confirmation", "Multi-Factor Trend Following", "Custom Flexible Strategy"],
+            [
+                "EMA 20 Crossover (Reverse & Trail)",
+                "Moving Average Crossover",
+                "RSI Confirmation",
+                "Multi-Factor Trend Following",
+                "Custom Flexible Strategy",
+            ],
         )
     with col_sym:
         symbol = st.text_input("Ticker Symbol", value="AAPL", key="bt_sym").strip().upper()
     with col_period:
-        period = st.selectbox("Historical Lookback", ["6mo", "1y", "2y", "5y"], index=1, key="bt_period")
+        default_period_idx = 0 if strat_choice == "EMA 20 Crossover (Reverse & Trail)" else 1
+        period_opts = ["5d", "1mo", "6mo", "1y", "2y", "5y"] if strat_choice == "EMA 20 Crossover (Reverse & Trail)" else ["6mo", "1y", "2y", "5y"]
+        period = st.selectbox("Historical Lookback", period_opts, index=default_period_idx, key="bt_period")
 
     # Strategy Parameters Form
-    with st.expander("Strategy & Engine Parameters", expanded=False):
+    allow_short = False
+    use_trailing_stop = False
+    trailing_stop_pct = 1.0
+    trailing_atr_mult = 1.5
+    use_atr_trailing = True
+    breakeven_trigger_pct = 0.5
+    interval = "1d"
+    warmup_period = 50
+
+    with st.expander("Strategy & Engine Parameters", expanded=(strat_choice == "EMA 20 Crossover (Reverse & Trail)")):
         p1, p2, p3, p4 = st.columns(4)
-        if strat_choice == "Moving Average Crossover":
+        if strat_choice == "EMA 20 Crossover (Reverse & Trail)":
+            allow_short = True
+            use_trailing_stop = True
+            with p1:
+                ema_p = st.number_input("EMA Period", value=20, min_value=2, max_value=200)
+            with p2:
+                interval = st.selectbox("Candle Timeframe", ["5m", "15m", "1h", "1d"], index=0)
+            with p3:
+                trailing_stop_pct = float(st.number_input("Trailing SL (%)", value=1.0, min_value=0.1, step=0.1))
+            with p4:
+                breakeven_trigger_pct = float(st.number_input("Breakeven Trigger (%)", value=0.5, min_value=0.0, step=0.1))
+            t1, t2 = st.columns(2)
+            with t1:
+                use_atr_trailing = st.checkbox("Use Dynamic ATR Trailing", value=True)
+            with t2:
+                trailing_atr_mult = float(st.number_input("Trailing ATR Multiplier", value=1.5, min_value=0.2, step=0.1))
+            strategy = EMA20CrossoverStrategy(
+                ema_period=int(ema_p),
+                timeframe=interval,
+                trailing_stop_pct=trailing_stop_pct,
+                use_atr_trailing=use_atr_trailing,
+                trailing_atr_multiplier=trailing_atr_mult,
+                breakeven_trigger_pct=breakeven_trigger_pct,
+            )
+            warmup_period = max(25, int(ema_p) + 2)
+        elif strat_choice == "Moving Average Crossover":
             with p1:
                 fast_p = st.number_input("Fast EMA", value=12, min_value=2, max_value=50)
             with p2:
@@ -69,8 +112,8 @@ def render_backtesting(data_provider: BaseMarketDataProvider):
     run_btn = st.button("Run Historical Backtest", type="primary", use_container_width=True)
 
     if run_btn:
-        with st.spinner(f"Loading {period} market data and simulating {strat_choice} for {symbol}..."):
-            res: MarketDataResult = data_provider.get_historical_ohlcv(symbol, period=period, interval="1d")
+        with st.spinner(f"Loading {period} ({interval}) market data and simulating {strat_choice} for {symbol}..."):
+            res: MarketDataResult = data_provider.get_historical_ohlcv(symbol, period=period, interval=interval)
 
             if not res.is_valid:
                 st.error(f"Backtest halted: {res.error}")
@@ -80,8 +123,14 @@ def render_backtesting(data_provider: BaseMarketDataProvider):
                 initial_capital=float(initial_cap),
                 fee_pct=float(fee_pct),
                 slippage_pct=float(slip_pct),
+                allow_short=allow_short,
+                use_trailing_stop=use_trailing_stop,
+                trailing_stop_pct=trailing_stop_pct,
+                trailing_atr_multiplier=trailing_atr_mult,
+                use_atr_trailing=use_atr_trailing,
+                breakeven_trigger_pct=breakeven_trigger_pct,
             )
-            bt_res: BacktestResult = engine.run(strategy, res.df, symbol, warmup_period=50)
+            bt_res: BacktestResult = engine.run(strategy, res.df, symbol, warmup_period=warmup_period)
 
         # Performance KPIs
         st.markdown("### Simulation Results")

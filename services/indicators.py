@@ -13,6 +13,7 @@ class IndicatorSnapshot:
     sma_20: Optional[float] = None
     sma_50: Optional[float] = None
     ema_12: Optional[float] = None
+    ema_20: Optional[float] = None
     ema_26: Optional[float] = None
     rsi_14: Optional[float] = None
     macd: Optional[float] = None
@@ -144,6 +145,7 @@ def add_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["SMA_20"] = compute_sma(close, 20)
     out["SMA_50"] = compute_sma(close, 50)
     out["EMA_12"] = compute_ema(close, 12)
+    out["EMA_20"] = compute_ema(close, 20)
     out["EMA_26"] = compute_ema(close, 26)
 
     # Momentum
@@ -196,6 +198,7 @@ def get_latest_indicators(df: pd.DataFrame) -> Optional[IndicatorSnapshot]:
         sma_20=float(last["SMA_20"]) if pd.notna(last.get("SMA_20")) else None,
         sma_50=float(last["SMA_50"]) if pd.notna(last.get("SMA_50")) else None,
         ema_12=ema_12,
+        ema_20=float(last["EMA_20"]) if pd.notna(last.get("EMA_20")) else None,
         ema_26=ema_26,
         rsi_14=float(last["RSI_14"]) if pd.notna(last.get("RSI_14")) else None,
         macd=float(last["MACD"]) if pd.notna(last.get("MACD")) else None,
