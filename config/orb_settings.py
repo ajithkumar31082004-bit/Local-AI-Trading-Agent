@@ -47,10 +47,12 @@ class ORBSettings:
     # Completed-hour ADX must confirm trend strength on every trend-following
     # entry. This floor is not gated by USE_REGIME_FILTER.
     trend_min_1h_adx: float = _float("TREND_MIN_1H_ADX", 22.0)
-    # Optional ceiling on completed-1h ADX. 0 disables it. Feature analysis of
-    # 65 live-config trades showed 1h ADX > 32 lost -16.2R (19% WR) while
+    # Ceiling on completed-1h ADX. 0 disables it. Feature analysis of 65
+    # live-config trades showed 1h ADX > 32 lost -16.2R (19% WR) while
     # <= 32 made +10.8R (56% WR): entries at extreme trend strength are late.
-    trend_max_1h_adx: float = _float("TREND_MAX_1H_ADX", 0.0)
+    # Threshold sweep (28/30/32/34) put 30-32 on a plateau; 32 is the best
+    # full-period value (+10.31R, PF 1.50, 56.1% WR over 41 trades).
+    trend_max_1h_adx: float = _float("TREND_MAX_1H_ADX", 32.0)
     # Continuation bar must clear average volume (history losses often had <1.0x HTF vol).
     trend_min_vol_ratio: float = _float("TREND_MIN_VOL_RATIO", 1.0)
     # Require 15m +DI/-DI momentum agreement with EMA stack (filters early reversals).

@@ -30,6 +30,9 @@ def make_cfg(**kwargs):
         "max_margin_pct_equity": 50.0,
         "min_signal_quality_score": 0.60,
         "trend_min_vol_ratio": 1.0,
+        # Synthetic frames can carry 1h ADX above the production ceiling (32);
+        # pin it off so these tests exercise the gate they are named for.
+        "trend_max_1h_adx": 0.0,
     }
     defaults.update(kwargs)
     return ORBSettings(**defaults)
