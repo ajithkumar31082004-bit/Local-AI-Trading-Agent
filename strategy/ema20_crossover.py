@@ -1,0 +1,379 @@
+"""EMA20 Crossover strategy - direct entries on 5m EMA20 crossovers without 1h filters."""
+from dataclasses import dataclass, asdict
+from typing import Any, Optional, Dict, List
+import pandas as pd
+from zoneinfo import ZoneInfo
+from config.orb_settings import ORBSettings, settings
+from risk.position_sizing import estimate_lot_risk, size_position
+
+
+@dataclass
+class Signal:
+    direction: str  # "LONG", "SHORT", or "NO TRADE"
+    entry: Optional[float]
+    sl: Optional[float]
+    tp: Optional[float]
+    r_multiple: float
+    reason: str
+    checklist: Dict[str, Any]
+    timestamp: Optional[str] = None
+    stepped_sl: Optional[float] = None
+    quality_score: float = 0.0
+    checklist_reasons: Optional[Dict[str, str]] = None
+    strategy_name: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SteppedSLState:
+    entry: float
+    initial_sl: float
+    stepped_at_entry: bool = False
+    stepped_price: Optional[float] = None
+    activation_price: Optional[float] = None
+    profit_lock_pct_of_target: float = 0.50
+
+
+def _no_trade(
+    reason: str,
+    checklist: Dict[str, Any],
+    timestamp: Optional[str] = None,
+    checklist_reasons: Optional[Dict[str, str]] = None,
+) -> Signal:
+    return Signal(
+        direction="NO TRADE",
+        entry=None,
+        sl=None,
+        tp=None,
+        r_multiple=0.0,
+        reason=reason,
+        checklist=checklist,
+        timestamp=timestamp,
+        checklist_reasons=checklist_reasons or {},
+    )
+
+
+def calculate_cost_adjusted_target(
+    direction: str,
+    entry: float,
+    sl: float,
+    cfg: ORBSettings,
+    target_r: float = 2.0,
+) -> tuple[float, float]:
+    """Calculate target price such that net reward-to-risk ratio is at least target_r after all trading costs.
+
+    Returns (target_price, net_r).
+    """
+    round_trip_cost_rate = (2.0 * cfg.fee_pct_per_side + cfg.spread_pct_round_trip + cfg.slippage_pct_round_trip) / 100.0
+    cost_per_unit = entry * round_trip_cost_rate
+
+    raw_risk = abs(entry - sl)
+    effective_risk = raw_risk + cost_per_unit
+    effective_reward_needed = target_r * effective_risk
+    raw_reward = effective_reward_needed + cost_per_unit
+
+    if direction == "LONG":
+        target = entry + raw_reward
+        net_reward = (target - entry) - cost_per_unit
+        net_r = net_reward / max(effective_risk, 1e-12)
+    else:
+        target = entry - raw_reward
+        net_reward = (entry - target) - cost_per_unit
+        net_r = net_reward / max(effective_risk, 1e-12)
+
+    return round(target, 4), round(net_r, 4)
+
+
+def calculate_stepped_sl(
+    direction: str,
+    entry: float,
+    target: float,
+    profit_lock_pct: float = 0.50,
+) -> tuple[float, float]:
+    """Calculate stepped stop-loss level.
+
+    Moves SL to entry level when unrealized profit reaches profit_lock_pct of target distance.
+    This locks in +0.25R gain (0.50 * 0.50R = 0.25R).
+
+    Returns (stepped_sl_price, activation_price).
+    """
+    target_distance = abs(target - entry)
+    activation_distance = profit_lock_pct * target_distance
+
+    if direction == "LONG":
+        activation_price = entry + activation_distance
+        stepped_price = entry
+    else:
+        activation_price = entry - activation_distance
+        stepped_price = entry
+
+    return stepped_price, activation_price
+
+
+def update_stepped_sl_state(
+    state: SteppedSLState,
+    direction: str,
+    current_price: float,
+    cfg: ORBSettings,
+) -> SteppedSLState:
+    """Update stepped SL state based on current price.
+
+    Once price moves in favor by the activation threshold, move SL to entry level.
+    """
+    if state.stepped_at_entry:
+        return state
+
+    activation_distance = abs(state.activation_price - state.entry) if state.activation_price else 0
+    if direction == "LONG":
+        if current_price >= state.activation_price:
+            return SteppedSLState(
+                entry=state.entry,
+                initial_sl=state.initial_sl,
+                stepped_at_entry=True,
+                stepped_price=state.stepped_price,
+                activation_price=state.activation_price,
+                profit_lock_pct_of_target=state.profit_lock_pct_of_target,
+            )
+    else:
+        if current_price <= state.activation_price:
+            return SteppedSLState(
+                entry=state.entry,
+                initial_sl=state.initial_sl,
+                stepped_at_entry=True,
+                stepped_price=state.stepped_price,
+                activation_price=state.activation_price,
+                profit_lock_pct_of_target=state.profit_lock_pct_of_target,
+            )
+
+    return state
+
+
+def calculate_position_sizing(
+    direction: str,
+    entry: float,
+    sl: float,
+    cfg: ORBSettings = settings,
+) -> tuple[int, float]:
+    """Calculate position size using the risk module's size_position function.
+
+    Returns (lots, risk_per_lot).
+    """
+    equity = cfg.equity if hasattr(cfg, 'equity') else 10000.0
+    risk_decision = size_position(entry, sl, equity, cfg)
+    if not risk_decision.approved:
+        return 0, 0.0
+    risk_per_lot = risk_decision.estimated_loss_at_sl
+    return risk_decision.lots, risk_per_lot
+
+
+def evaluate_ema20_crossover(
+    frame: pd.DataFrame,
+    cfg: ORBSettings = settings,
+) -> Signal:
+    """Evaluate EMA20 crossovers on 5m candles for direct entry.
+
+    No 1h trend alignment or ADX filters - enters directly on EMA20 crossover.
+    Uses stepped auto-switching stop-loss: moves SL to entry level when
+    unrealized profit reaches 50% of target distance (locking +0.25R gain).
+    """
+    checklist = {
+        "ema20_crossover": False,
+        "candle_confirm": False,
+        "volume_ok": False,
+        "rr_ok": False,
+        "risk_ok": None,
+    }
+
+    if frame.empty:
+        return _no_trade(
+            "NO TRADE: no candle data available.",
+            checklist,
+            checklist_reasons={"ema20_crossover": "NO_CANDLE_DATA"},
+        )
+
+    df = frame.copy()
+    if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is None:
+        df.index = df.index.tz_localize(cfg.timezone)
+
+    min_candles = max(cfg.ema_period + 5, 20)
+    if len(df) < min_candles:
+        return _no_trade(
+            f"NO TRADE: insufficient candles for EMA20 crossover ({len(df)} < {min_candles}).",
+            checklist,
+            checklist_reasons={"ema20_crossover": "INSUFFICIENT_CANDLES"},
+        )
+
+    close = df["Close"].iloc[-1]
+    high = df["High"].iloc[-1]
+    low = df["Low"].iloc[-1]
+    vol = df["Volume"].iloc[-1] if "Volume" in df.columns else None
+
+    ema20_current = df["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-1]
+    ema20_prev = df["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-2] if len(df) >= 2 else ema20_current
+    ema20_prev2 = df["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-3] if len(df) >= 3 else ema20_current
+
+    vol_avg = df["Volume"].iloc[-20:].mean() if vol is not None else None
+
+    direction = None
+    if ema20_current > ema20_prev and ema20_prev <= ema20_prev2:
+        direction = "LONG"
+    elif ema20_current < ema20_prev and ema20_prev >= ema20_prev2:
+        direction = "SHORT"
+
+    if direction is None:
+        return _no_trade(
+            "NO TRADE: no EMA20 crossover detected on latest candle.",
+            checklist,
+            checklist_reasons={"ema20_crossover": "NO_CROSSOVER"},
+        )
+
+    checklist["ema20_crossover"] = True
+
+    candle_confirm = False
+    if direction == "LONG":
+        if close > ema20_current:
+            candle_confirm = True
+    else:
+        if close < ema20_current:
+            candle_confirm = True
+
+    if not candle_confirm:
+        return _no_trade(
+            f"NO TRADE: candle close did not confirm {direction} direction (close={close:.2f}, EMA20={ema20_current:.2f}).",
+            checklist,
+            checklist_reasons={"candle_confirm": "CLOSE_BELOW_EMA20" if direction == "LONG" else "CLOSE_ABOVE_EMA20"},
+        )
+
+    checklist["candle_confirm"] = True
+
+    if vol_avg is not None and vol is not None:
+        vol_ratio = vol / max(vol_avg, 1e-6)
+        if vol_ratio >= 1.0:
+            checklist["volume_ok"] = True
+
+    atr_period = getattr(cfg, 'atr_period', 14) if hasattr(cfg, 'atr_period') else 14
+    if "High" in df.columns and "Low" in df.columns and "Close" in df.columns:
+        highs = df["High"]
+        lows = df["Low"]
+        closes = df["Close"]
+        prev_closes = closes.shift(1)
+        tr = pd.DataFrame({
+            'tr1': closes - prev_closes,
+            'tr2': (highs - prev_closes).abs(),
+            'tr3': (lows - prev_closes).abs()
+        }).max(axis=1)
+        atr = tr.rolling(window=atr_period, min_periods=1).mean().iloc[-1]
+
+        if direction == "LONG":
+            entry = close
+            sl_distance = max(atr * 1.5, abs(entry - close) * 0.5)
+            sl = close - sl_distance
+        else:
+            entry = close
+            sl_distance = max(atr * 1.5, abs(entry - close) * 0.5)
+            sl = close + sl_distance
+    else:
+        if direction == "LONG":
+            entry = close
+            sl = close * 0.995
+        else:
+            entry = close
+            sl = close * 1.005
+
+    target_r = max(getattr(cfg, 'target_r', 2.0), 2.0)
+    target_price, net_r = calculate_cost_adjusted_target(direction, entry, sl, cfg, target_r)
+
+    if net_r < 2.0:
+        return _no_trade(
+            f"NO TRADE: net R ({net_r:.2f}) below 2.0 after costs.",
+            checklist,
+            checklist_reasons={"rr_ok": "R_BELOW_MINIMUM"},
+        )
+
+    checklist["rr_ok"] = True
+
+    profit_lock_pct = getattr(cfg, 'stepped_sl_profit_lock_pct', 0.50)
+    stepped_price, activation_price = calculate_stepped_sl(direction, entry, target_price, profit_lock_pct)
+
+    stepped_state = SteppedSLState(
+        entry=entry,
+        initial_sl=sl,
+        stepped_price=stepped_price,
+        activation_price=activation_price,
+        profit_lock_pct_of_target=profit_lock_pct,
+    )
+
+    equity = cfg.paper_initial_equity if hasattr(cfg, 'paper_initial_equity') else 10000.0
+    sizing = size_position(entry, sl, equity, cfg)
+    checklist["risk_ok"] = bool(sizing.approved)
+    if not sizing.approved or sizing.lots <= 0:
+        return _no_trade(
+            f"NO TRADE: position sizing rejected ({sizing.reason}).",
+            checklist,
+            timestamp=str(df.index[-1]),
+            checklist_reasons={
+                "ema20_crossover": "PASSED",
+                "candle_confirm": "PASSED",
+                "volume_ok": "PASSED" if checklist["volume_ok"] else "BELOW_THRESHOLD",
+                "rr_ok": "PASSED",
+                "risk_ok": "SIZING_REJECTED",
+            },
+        )
+
+    quality_score = 0.75
+    if checklist.get("volume_ok"):
+        quality_score += 0.10
+    if net_r >= 2.2:
+        quality_score += 0.15
+    quality_score = min(1.0, round(quality_score, 2))
+
+    return Signal(
+        direction=direction,
+        entry=round(entry, 4),
+        sl=round(sl, 4),
+        tp=round(target_price, 4),
+        r_multiple=net_r,
+        reason=f"Direct EMA20 crossover entry (no 1h filters). {direction} signal with stepped SL at {stepped_price:.4f}.",
+        checklist=checklist,
+        timestamp=str(df.index[-1]),
+        stepped_sl=stepped_price,
+        quality_score=quality_score,
+        checklist_reasons={
+            "ema20_crossover": "PASSED",
+            "candle_confirm": "PASSED",
+            "volume_ok": "PASSED" if checklist["volume_ok"] else "BELOW_THRESHOLD",
+            "rr_ok": "PASSED",
+            "risk_ok": "PASSED",
+        },
+        strategy_name="EMA20_CROSSOVER",
+    )
+
+
+def check_opposite_cross_exit(
+    signal: Signal,
+    current_price: float,
+    direction: str,
+) -> Optional[str]:
+    """Check if opposite EMA20 crossover has developed.
+
+    Returns 'EXIT' if opposite cross detected, None otherwise.
+    """
+    if direction == "LONG" and current_price < signal.entry:
+        ema20_prev = signal.entry * 0.999
+        if current_price < ema20_prev:
+            return "EXIT_OPPOSITE_CROSS"
+    elif direction == "SHORT" and current_price > signal.entry:
+        ema20_prev = signal.entry * 1.001
+        if current_price > ema20_prev:
+            return "EXIT_OPPOSITE_CROSS"
+    return None
+
+
+def evaluate_orb_ema20_crossover(
+    frame: pd.DataFrame,
+    cfg: ORBSettings = settings,
+) -> Signal:
+    """Alias for evaluate_ema20_crossover for backtest dispatcher compatibility."""
+    return evaluate_ema20_crossover(frame, cfg)

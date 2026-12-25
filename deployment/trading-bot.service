@@ -1,0 +1,18 @@
+[Unit]
+Description=XAUTUSD Trading Bot (Delta Exchange India)
+After=network.target
+
+[Service]
+Type=simple
+User=ec2-user
+WorkingDirectory=/home/ec2-user/trading-bot
+Environment="PATH=/home/ec2-user/.local/bin:/usr/local/bin:/usr/bin"
+EnvironmentFile=/home/ec2-user/trading-bot/.env
+ExecStart=/usr/bin/python3 /home/ec2-user/trading-bot/bot/main.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
