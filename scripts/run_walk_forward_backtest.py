@@ -115,9 +115,9 @@ def run_walk_forward():
         "risk_pct": 0.5,
         "max_margin_pct_equity": 10.0,
         "leverage": 2.0,
-        "fee_pct_per_side": 0.01,
-        "spread_pct_round_trip": 0.02,
-        "slippage_pct_round_trip": 0.02,
+        "fee_pct_per_side": 0.012,
+        "spread_pct_round_trip": 0.005,
+        "slippage_pct_round_trip": 0.005,
         "contract_size_xaut": 0.001,
         "lot_increment": 1,
     }
