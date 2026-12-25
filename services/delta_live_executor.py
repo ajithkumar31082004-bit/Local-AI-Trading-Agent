@@ -86,6 +86,168 @@ class DeltaLiveExecutor(BaseExecutionEngine):
         self._position_stage: Dict[str, int] = {}
         self._position_start_time: Dict[str, datetime] = {}
 
+    def close_open_short_position(
+        self,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Immediately close any open SHORT position (reduce-only market buy).
+
+        Used by strict SHORT-ONLY EMA 20 Crossover when a 5m candle closes above EMA 20.
+        Never opens a LONG position under any circumstances.
+        """
+        account_state = self.account_service.get_account_state()
+        if not account_state.is_valid:
+            return {"closed": False, "error": f"Account lookup failed: {account_state.error}"}
+
+        if not account_state.open_positions:
+            return {"closed": False, "error": None}
+
+        pos = account_state.open_positions[0]
+        size = int(pos.get("size", 0))
+        if size >= 0:
+            # Flat or non-short; do nothing (strict SHORT-ONLY close helper)
+            return {"closed": False, "error": None}
+
+        close_size = abs(size)
+        product_id = int(pos.get("product_id", self.cfg.product_id))
+
+        # 1. Cancel resting SL/TP bracket orders cleanly
+        self.cancel_all_product_orders()
+
+        # 2. Submit reduce-only market BUY to cover SHORT immediately
+        client_order_id = f"EXITSHORT_{int(time.time())}"
+        payload = {
+            "product_id": product_id,
+            "size": close_size,
+            "side": "buy",
+            "order_type": "market_order",
+            "reduce_only": True,
+            "client_order_id": client_order_id,
+        }
+        compact_payload = json.dumps(payload, separators=(",", ":"))
+        path = "/v2/orders"
+        try:
+            headers = self.client._get_headers("POST", path, payload=compact_payload)
+            url = f"{self.client.base_url}{path}"
+            res = requests.post(
+                url,
+                data=compact_payload,
+                headers=headers,
+                timeout=self.cfg.request_timeout_seconds,
+            )
+            if res.status_code not in (200, 201):
+                return {"closed": False, "error": f"Close SHORT HTTP {res.status_code}: {res.text[:200]}"}
+        except Exception as exc:
+            return {"closed": False, "error": f"Close SHORT error: {exc}"}
+
+        pos_key = str(product_id)
+        self._position_stage.pop(pos_key, None)
+        self._position_initial_sl.pop(pos_key, None)
+        self._position_start_time.pop(pos_key, None)
+        self._ratcheted_positions.discard(pos_key)
+
+        logger.info("Strict SHORT-ONLY exit closed SHORT x%d (%s). No LONG opened.", close_size, reason)
+        try:
+            send_telegram_alert(
+                f"🛑 <b>SHORT POSITION CLOSED (EMA20 EXIT)</b>\n\n"
+                f"• <b>Symbol:</b> {self.cfg.symbol}\n"
+                f"• <b>Closed:</b> SHORT x{close_size}\n"
+                f"• <b>Mode:</b> STRICT SHORT-ONLY (no LONG opened)\n"
+                f"• <b>Reason:</b> {reason}"
+            )
+        except Exception:
+            pass
+        return {"closed": True, "close_size": close_size, "error": None}
+
+    def close_opposite_position_for_reversal(
+        self,
+        target_direction: str,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Close any open opposite position on Delta Exchange to execute a reverse exit.
+
+        Returns dict with keys:
+          - reversed: bool (True if an opposite position was closed)
+          - same_direction: bool (True if already holding target_direction)
+          - error: Optional[str]
+        """
+        account_state = self.account_service.get_account_state()
+        if not account_state.is_valid:
+            return {"reversed": False, "same_direction": False, "error": f"Account lookup failed: {account_state.error}"}
+
+        clean_target = target_direction.upper()
+        if not account_state.open_positions:
+            return {"reversed": False, "same_direction": False, "error": None}
+
+        pos = account_state.open_positions[0]
+        size = int(pos.get("size", 0))
+        if size == 0:
+            return {"reversed": False, "same_direction": False, "error": None}
+
+        current_side = "LONG" if size > 0 else "SHORT"
+        if current_side == clean_target:
+            return {"reversed": False, "same_direction": True, "error": None}
+
+        close_side = "sell" if size > 0 else "buy"
+        close_size = abs(size)
+        product_id = int(pos.get("product_id", self.cfg.product_id))
+
+        # 1. Cancel existing bracket / pending orders so reduce-only close is clean
+        self.cancel_all_product_orders()
+
+        # 2. Submit reduce-only market close order
+        client_order_id = f"REV_{int(time.time())}_{close_side}"
+        payload = {
+            "product_id": product_id,
+            "size": close_size,
+            "side": close_side,
+            "order_type": "market_order",
+            "reduce_only": True,
+            "client_order_id": client_order_id,
+        }
+        compact_payload = json.dumps(payload, separators=(",", ":"))
+        path = "/v2/orders"
+        try:
+            headers = self.client._get_headers("POST", path, payload=compact_payload)
+            url = f"{self.client.base_url}{path}"
+            res = requests.post(
+                url,
+                data=compact_payload,
+                headers=headers,
+                timeout=self.cfg.request_timeout_seconds,
+            )
+            if res.status_code not in (200, 201):
+                return {
+                    "reversed": False,
+                    "same_direction": False,
+                    "error": f"Reverse close HTTP {res.status_code}: {res.text[:200]}",
+                }
+        except Exception as exc:
+            return {"reversed": False, "same_direction": False, "error": f"Reverse close error: {exc}"}
+
+        # 3. Reset trailing-stop tracking for the closed position
+        pos_key = str(product_id)
+        self._position_stage.pop(pos_key, None)
+        self._position_initial_sl.pop(pos_key, None)
+        self._position_start_time.pop(pos_key, None)
+        self._ratcheted_positions.discard(pos_key)
+
+        logger.info("Reverse exit closed %s x%d (%s). Opening %s.", current_side, close_size, reason, clean_target)
+        try:
+            send_telegram_alert(
+                f"🔄 <b>REVERSE EXIT EXECUTED</b>\n\n"
+                f"• <b>Symbol:</b> {self.cfg.symbol}\n"
+                f"• <b>Closed:</b> {current_side} x{close_size}\n"
+                f"• <b>Opening:</b> {clean_target}\n"
+                f"• <b>Reason:</b> {reason}"
+            )
+        except Exception:
+            pass
+
+        # Brief settle window for exchange position update before opening opposite leg
+        time.sleep(0.5)
+        return {"reversed": True, "same_direction": False, "closed_side": current_side, "close_size": close_size, "error": None}
+
     def validate_preflight(
         self,
         direction: str,
@@ -265,6 +427,29 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 "status": "REJECTED",
                 "details": {"diagnostic_code": "QUALITY_BELOW_MINIMUM"},
             }
+
+        # Strict SHORT-ONLY safety guard for EMA20_CROSSOVER: never open LONG under any circumstance
+        if strategy_name in {"EMA20", "EMA20_CROSSOVER"}:
+            if clean_dir == "LONG":
+                logger.warning("Blocked LONG order in strict SHORT-ONLY EMA20_CROSSOVER mode.")
+                return {
+                    "success": False,
+                    "error": "Strict SHORT-ONLY mode: LONG positions are prohibited under all circumstances.",
+                    "status": "REJECTED",
+                    "details": {"diagnostic_code": "SHORT_ONLY_ENFORCED"},
+                }
+            # If already holding SHORT, skip duplicate entry and keep dynamic trailing SL active
+            if ctx.get("short_only"):
+                acc_chk = self.account_service.get_account_state()
+                if acc_chk.is_valid and acc_chk.open_positions:
+                    pos_size = int(acc_chk.open_positions[0].get("size", 0))
+                    if pos_size < 0:
+                        return {
+                            "success": False,
+                            "error": "Already holding SHORT position; holding and trailing stop-loss.",
+                            "status": "SKIPPED",
+                            "details": {"diagnostic_code": "SAME_DIRECTION_HOLD"},
+                        }
 
         side = "buy" if clean_dir == "LONG" else "sell"
         audit_ok, audit_msg, details = self.validate_preflight(
@@ -708,6 +893,14 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                         target_sl = round(entry_price + sign * (lock_r * risk_dist), 2)
                         target_stage = 4
                         stage_desc = f"Ratcheted {side_label} Stop-Loss to Lock +{lock_r:.2f}R Profit (${target_sl:.2f})"
+                elif r_achieved >= 2.0:
+                    # Continuous dynamic trailing stop: always trails 0.50R behind peak excursion
+                    locked_r = round(r_achieved - 0.50, 2)
+                    cand_sl = round(entry_price + sign * (locked_r * risk_dist), 2)
+                    if (size > 0 and cand_sl > current_sl + 0.05) or (size < 0 and cand_sl < current_sl - 0.05):
+                        target_sl = cand_sl
+                        target_stage = max(current_stage, 5)
+                        stage_desc = f"Dynamic Trailing {side_label} SL Locked +{locked_r:.2f}R (${target_sl:.2f})"
                 elif r_achieved >= 1.8 and current_stage < 4:
                     target_sl = round(entry_price + sign * (1.30 * risk_dist), 2)
                     target_stage = 4

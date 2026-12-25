@@ -171,6 +171,7 @@ def calculate_position_sizing(
 def evaluate_ema20_crossover(
     frame: pd.DataFrame,
     cfg: ORBSettings = settings,
+    equity: Optional[float] = None,
 ) -> Signal:
     """Evaluate EMA20 crossovers on 5m candles for direct entry.
 
@@ -205,47 +206,61 @@ def evaluate_ema20_crossover(
             checklist_reasons={"ema20_crossover": "INSUFFICIENT_CANDLES"},
         )
 
-    close = df["Close"].iloc[-1]
-    high = df["High"].iloc[-1]
-    low = df["Low"].iloc[-1]
-    vol = df["Volume"].iloc[-1] if "Volume" in df.columns else None
+    close = float(df["Close"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2]) if len(df) >= 2 else close
+    high = float(df["High"].iloc[-1])
+    low = float(df["Low"].iloc[-1])
+    vol = float(df["Volume"].iloc[-1]) if "Volume" in df.columns else None
 
-    ema20_current = df["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-1]
-    ema20_prev = df["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-2] if len(df) >= 2 else ema20_current
-    ema20_prev2 = df["Close"].ewm(span=20, adjust=False, min_periods=1).mean().iloc[-3] if len(df) >= 3 else ema20_current
+    ema_period = int(getattr(cfg, "ema_period", 20) or 20)
+    ema20_series = df["Close"].ewm(span=ema_period, adjust=False, min_periods=1).mean()
+    ema20_current = float(ema20_series.iloc[-1])
+    ema20_prev = float(ema20_series.iloc[-2]) if len(df) >= 2 else ema20_current
 
-    vol_avg = df["Volume"].iloc[-20:].mean() if vol is not None else None
+    vol_avg = float(df["Volume"].iloc[-20:].mean()) if vol is not None else None
 
+    # Strict SHORT-ONLY EMA 20 Crossover (5-minute candle close relative to EMA 20):
+    #   close < EMA20 -> SHORT (enter if not already short)
+    #   close > EMA20 -> CLOSE any open SHORT immediately; NEVER open LONG
     direction = None
-    if ema20_current > ema20_prev and ema20_prev <= ema20_prev2:
-        direction = "LONG"
-    elif ema20_current < ema20_prev and ema20_prev >= ema20_prev2:
+    is_crossover = False
+    if close > ema20_current:
+        is_crossover = prev_close <= ema20_prev
+        return Signal(
+            direction="NO TRADE",
+            entry=None,
+            sl=None,
+            tp=None,
+            r_multiple=0.0,
+            reason=(
+                f"EMA{ema_period} 5m close above ({close:.2f} > {ema20_current:.2f})"
+                f"{' [CROSSOVER]' if is_crossover else ''}: "
+                f"Strict SHORT-ONLY mode — close any open SHORT immediately; never open LONG."
+            ),
+            checklist=checklist,
+            timestamp=str(df.index[-1]),
+            checklist_reasons={"ema20_crossover": "CLOSE_ABOVE_EMA20_EXIT_SHORT"},
+            strategy_name="EMA20_CROSSOVER",
+        )
+    elif close < ema20_current:
         direction = "SHORT"
+        is_crossover = prev_close >= ema20_prev
 
     if direction is None:
-        return _no_trade(
-            "NO TRADE: no EMA20 crossover detected on latest candle.",
-            checklist,
-            checklist_reasons={"ema20_crossover": "NO_CROSSOVER"},
+        return Signal(
+            direction="NO TRADE",
+            entry=None,
+            sl=None,
+            tp=None,
+            r_multiple=0.0,
+            reason=f"NO TRADE: 5m candle closed exactly at EMA{ema_period} ({ema20_current:.2f}).",
+            checklist=checklist,
+            timestamp=str(df.index[-1]),
+            checklist_reasons={"ema20_crossover": "AT_EMA20"},
+            strategy_name="EMA20_CROSSOVER",
         )
 
     checklist["ema20_crossover"] = True
-
-    candle_confirm = False
-    if direction == "LONG":
-        if close > ema20_current:
-            candle_confirm = True
-    else:
-        if close < ema20_current:
-            candle_confirm = True
-
-    if not candle_confirm:
-        return _no_trade(
-            f"NO TRADE: candle close did not confirm {direction} direction (close={close:.2f}, EMA20={ema20_current:.2f}).",
-            checklist,
-            checklist_reasons={"candle_confirm": "CLOSE_BELOW_EMA20" if direction == "LONG" else "CLOSE_ABOVE_EMA20"},
-        )
-
     checklist["candle_confirm"] = True
 
     if vol_avg is not None and vol is not None:
@@ -260,19 +275,17 @@ def evaluate_ema20_crossover(
         closes = df["Close"]
         prev_closes = closes.shift(1)
         tr = pd.DataFrame({
-            'tr1': closes - prev_closes,
+            'tr1': highs - lows,
             'tr2': (highs - prev_closes).abs(),
             'tr3': (lows - prev_closes).abs()
         }).max(axis=1)
         atr = tr.rolling(window=atr_period, min_periods=1).mean().iloc[-1]
 
+        entry = close
+        sl_distance = max(atr * 1.5, entry * 0.0015)
         if direction == "LONG":
-            entry = close
-            sl_distance = max(atr * 1.5, abs(entry - close) * 0.5)
             sl = close - sl_distance
         else:
-            entry = close
-            sl_distance = max(atr * 1.5, abs(entry - close) * 0.5)
             sl = close + sl_distance
     else:
         if direction == "LONG":
@@ -305,8 +318,8 @@ def evaluate_ema20_crossover(
         profit_lock_pct_of_target=profit_lock_pct,
     )
 
-    equity = cfg.paper_initial_equity if hasattr(cfg, 'paper_initial_equity') else 10000.0
-    sizing = size_position(entry, sl, equity, cfg)
+    eff_equity = float(equity) if equity is not None else float(getattr(cfg, 'paper_initial_equity', 10000.0))
+    sizing = size_position(entry, sl, eff_equity, cfg)
     checklist["risk_ok"] = bool(sizing.approved)
     if not sizing.approved or sizing.lots <= 0:
         return _no_trade(
@@ -322,11 +335,11 @@ def evaluate_ema20_crossover(
             },
         )
 
-    quality_score = 0.75
+    quality_score = 0.85 if is_crossover else 0.78
     if checklist.get("volume_ok"):
-        quality_score += 0.10
+        quality_score += 0.08
     if net_r >= 2.2:
-        quality_score += 0.15
+        quality_score += 0.07
     quality_score = min(1.0, round(quality_score, 2))
 
     return Signal(
@@ -335,7 +348,12 @@ def evaluate_ema20_crossover(
         sl=round(sl, 4),
         tp=round(target_price, 4),
         r_multiple=net_r,
-        reason=f"Direct EMA20 crossover entry (no 1h filters). {direction} signal with stepped SL at {stepped_price:.4f}.",
+        reason=(
+            f"EMA{ema_period} 5m close {'above' if direction == 'LONG' else 'below'} "
+            f"({close:.2f} {'>' if direction == 'LONG' else '<'} {ema20_current:.2f})"
+            f"{' [CROSSOVER]' if is_crossover else ''}. "
+            f"Strict SHORT-ONLY {direction} with dynamic trailing SL (initial {sl:.2f}, lock {stepped_price:.2f})."
+        ),
         checklist=checklist,
         timestamp=str(df.index[-1]),
         stepped_sl=stepped_price,

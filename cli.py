@@ -46,7 +46,10 @@ def get_mode_banner(mode: str, kill_switch: bool = False) -> str:
 def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: bool = False, strategy: Optional[str] = None):
     chosen_strat = (strategy or getattr(settings, "strategy_type", "ORB")).upper()
     adaptive_context = None
-    if chosen_strat in ("TREND", "TREND_FOLLOWING"):
+    if chosen_strat in ("EMA20", "EMA20_CROSSOVER"):
+        from strategy.ema20_crossover import evaluate_ema20_crossover
+        sig = evaluate_ema20_crossover(frame, settings, equity=equity)
+    elif chosen_strat in ("TREND", "TREND_FOLLOWING"):
         from strategy.trend_following import evaluate_trend_following
         sig = evaluate_trend_following(frame, settings)
     elif chosen_strat in ("VWAP", "VWAP_EMA"):
@@ -125,6 +128,20 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
         except Exception:
             pass
 
+    # Strict SHORT-ONLY exit: if 5m candle closed above EMA20, immediately close any open SHORT
+    # (never blocked by entry cooldowns or daily loss limits, and never opens a LONG)
+    if (
+        chosen_strat in ("EMA20", "EMA20_CROSSOVER")
+        and reserve_alert
+        and settings.mode == "LIVE"
+        and (getattr(sig, "checklist_reasons", {}) or {}).get("ema20_crossover") == "CLOSE_ABOVE_EMA20_EXIT_SHORT"
+    ):
+        exit_res = DeltaLiveExecutor().close_open_short_position(reason=sig.reason)
+        if exit_res.get("closed"):
+            print(f"\n[OK] Strict SHORT-ONLY exit: closed SHORT x{exit_res['close_size']} (no LONG opened).")
+        elif exit_res.get("error"):
+            print(f"\n[ERROR] Failed to close open SHORT on EMA20 exit: {exit_res['error']}")
+
     if sig.direction in {"LONG", "SHORT"}:
         allowed, reason, guard_state = risk_state.can_trade(now)
         if not allowed:
@@ -145,6 +162,9 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                     strategy_name=chosen_strat,
                     account_equity=effective_equity,
                 )
+                if chosen_strat in ("EMA20", "EMA20_CROSSOVER"):
+                    trade_context["short_only"] = True
+                    trade_context["strategy_name"] = "EMA20_CROSSOVER"
                 if adaptive_context is not None:
                     trade_context["adaptive_context"] = adaptive_context
                 if settings.mode == "LIVE":
@@ -217,7 +237,9 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
     mode_tag = f"MODE: {settings.mode}"
     if settings.kill_switch_active:
         mode_tag += " | ⚠️ KILL SWITCH ACTIVE"
-    if chosen_strat in ("TREND", "TREND_FOLLOWING"):
+    if chosen_strat in ("EMA20", "EMA20_CROSSOVER"):
+        strat_title = "EMA 20 CROSSOVER (STRICT SHORT-ONLY, 5m Close & Dynamic Trail)"
+    elif chosen_strat in ("TREND", "TREND_FOLLOWING"):
         strat_title = "TREND-FOLLOWING (15m Trend + 5m Pullback)"
     elif chosen_strat in ("HTF_SWING_BREAKOUT", "HTF_BREAKOUT"):
         strat_title = "HTF SWING BREAKOUT (1h Trend + 15m Donchian)"
@@ -228,7 +250,10 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
     print("=" * 70)
     print(f"Symbol: {settings.symbol} | Strategy: {chosen_strat} | Timezone: {settings.timezone}")
     print(f"Last Completed Candle: {sig.timestamp or 'N/A'}")
-    print(f"ORB High: {sig.orb_high if sig.orb_high is not None else 'Pending'} | ORB Low: {sig.orb_low if sig.orb_low is not None else 'Pending'}")
+    _orb_h = getattr(sig, 'orb_high', None)
+    _orb_l = getattr(sig, 'orb_low', None)
+    if _orb_h is not None or _orb_l is not None:
+        print(f"ORB High: {_orb_h if _orb_h is not None else 'Pending'} | ORB Low: {_orb_l if _orb_l is not None else 'Pending'}")
     print(f"EMA20: {ema_val} | EMA Slope: {ema_slope_val}")
     print(f"Candle Volume: {vol_val} | Prior 20-Bar Avg Volume: {vol_avg_val}")
     print("-" * 70)
@@ -294,7 +319,7 @@ def main():
     live.add_argument("--candles", type=int, default=500, help="Number of lookback candles to fetch")
     live.add_argument("--symbol", default=settings.symbol, help="Exchange product symbol")
     live.add_argument("--equity", type=float, default=10000.0, help="Paper account equity in USD")
-    live.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT"], help="Strategy model to evaluate")
+    live.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT", "EMA20", "EMA20_CROSSOVER"], help="Strategy model to evaluate")
 
     # 2. Continuous watch mode
     watch = sub.add_parser("watch", help="Poll completed 5m candles and alert on each new completed bar")
@@ -302,14 +327,14 @@ def main():
     watch.add_argument("--symbol", default=settings.symbol)
     watch.add_argument("--equity", type=float, default=10000.0)
     watch.add_argument("--poll-seconds", type=int, default=60, help="Polling interval in seconds (minimum 10s)")
-    watch.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT"], help="Strategy model to watch")
+    watch.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT", "EMA20", "EMA20_CROSSOVER"], help="Strategy model to watch")
     watch.add_argument("--auto-retrain-hours", type=float, default=24.0, help="Self-retrain cadence in hours when watching ADAPTIVE/META (0 disables)")
 
     # 2b. Real-time WebSocket Paper Trading Mode
     paper_cmd = sub.add_parser("paper-live", help="Start continuous real-time PAPER trading with live Delta Exchange WebSocket feed")
     paper_cmd.add_argument("--symbol", default=settings.symbol, help="Exchange product symbol")
     paper_cmd.add_argument("--equity", type=float, default=10000.0, help="Simulated initial paper equity in USD")
-    paper_cmd.add_argument("--strategy", default="PORTFOLIO", choices=["PORTFOLIO", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT"], help="Strategy model to execute")
+    paper_cmd.add_argument("--strategy", default="PORTFOLIO", choices=["PORTFOLIO", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT", "EMA20", "EMA20_CROSSOVER"], help="Strategy model to execute")
     paper_cmd.add_argument("--candles", type=int, default=getattr(settings, "bootstrap_lookback_candles", 450), help="Historical 5m candles to bootstrap for indicator readiness (min 450 recommended)")
 
     # 3. CSV evaluation
@@ -321,7 +346,7 @@ def main():
     bt = sub.add_parser("backtest", help="Replay a CSV of historical 5m candles with cost and risk rules")
     bt.add_argument("path", help="Path to local OHLCV CSV")
     bt.add_argument("--equity", type=float, default=10000.0)
-    bt.add_argument("--strategy", default=getattr(settings, "strategy_type", "ORB"), choices=["ORB", "TREND", "TREND_FOLLOWING", "HTF_SWING_BREAKOUT", "ADAPTIVE", "PORTFOLIO"], help="Strategy model to backtest")
+    bt.add_argument("--strategy", default=getattr(settings, "strategy_type", "ORB"), choices=["ORB", "TREND", "TREND_FOLLOWING", "HTF_SWING_BREAKOUT", "ADAPTIVE", "PORTFOLIO", "EMA20", "EMA20_CROSSOVER"], help="Strategy model to backtest")
     bt.add_argument("--chart", default="data/orb_equity_curve.html", help="Path to save Plotly equity curve HTML")
 
     # 5. Record result
