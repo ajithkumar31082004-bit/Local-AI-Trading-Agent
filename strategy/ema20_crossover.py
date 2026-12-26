@@ -216,15 +216,39 @@ def evaluate_ema20_crossover(
     ema20_series = df["Close"].ewm(span=ema_period, adjust=False, min_periods=1).mean()
     ema20_current = float(ema20_series.iloc[-1])
     ema20_prev = float(ema20_series.iloc[-2]) if len(df) >= 2 else ema20_current
+    # Use 3-bar slope (15m trend direction on 5m bars); a 1-bar EMA slope is
+    # mathematically identical in sign to (close - ema20_current).
+    ema20_slope_ref = float(ema20_series.iloc[-4]) if len(df) >= 4 else ema20_prev
+    ema20_slope = ema20_current - ema20_slope_ref
 
     vol_avg = float(df["Volume"].iloc[-20:].mean()) if vol is not None else None
 
+    atr_period = int(getattr(cfg, "atr_period", 14) or 14)
+    has_ohlc = "High" in df.columns and "Low" in df.columns and "Close" in df.columns
+    if has_ohlc:
+        highs = df["High"]
+        lows = df["Low"]
+        closes = df["Close"]
+        prev_closes = closes.shift(1)
+        tr = pd.DataFrame({
+            "tr1": highs - lows,
+            "tr2": (highs - prev_closes).abs(),
+            "tr3": (lows - prev_closes).abs(),
+        }).max(axis=1)
+        atr = float(tr.rolling(window=atr_period, min_periods=1).mean().iloc[-1])
+    else:
+        atr = 0.0
+
     # Strict SHORT-ONLY EMA 20 Crossover (5-minute candle close relative to EMA 20):
-    #   close < EMA20 -> SHORT (enter if not already short)
-    #   close > EMA20 -> CLOSE any open SHORT immediately; NEVER open LONG
+    #   close > EMA20 + exit_buffer -> CLOSE any open SHORT immediately; NEVER open LONG
+    #   EMA20 < close <= EMA20 + exit_buffer -> HOLD open SHORT inside noise buffer
+    #   close < EMA20 (with ATR >= $1.50, negative EMA20 slope, and weekday if skip_weekends) -> SHORT
+    exit_buffer = max(0.25 * atr, 0.50)
+    min_atr_entry = float(getattr(cfg, "ema20_min_atr_usd", 1.50))
+
     direction = None
     is_crossover = False
-    if close > ema20_current:
+    if close > ema20_current + exit_buffer:
         is_crossover = prev_close <= ema20_prev
         return Signal(
             direction="NO TRADE",
@@ -233,7 +257,8 @@ def evaluate_ema20_crossover(
             tp=None,
             r_multiple=0.0,
             reason=(
-                f"EMA{ema_period} 5m close above ({close:.2f} > {ema20_current:.2f})"
+                f"EMA{ema_period} 5m close above buffer ({close:.2f} > {ema20_current + exit_buffer:.2f}, "
+                f"EMA={ema20_current:.2f}, buf={exit_buffer:.2f})"
                 f"{' [CROSSOVER]' if is_crossover else ''}: "
                 f"Strict SHORT-ONLY mode — close any open SHORT immediately; never open LONG."
             ),
@@ -242,7 +267,78 @@ def evaluate_ema20_crossover(
             checklist_reasons={"ema20_crossover": "CLOSE_ABOVE_EMA20_EXIT_SHORT"},
             strategy_name="EMA20_CROSSOVER",
         )
+    elif close > ema20_current:
+        return Signal(
+            direction="NO TRADE",
+            entry=None,
+            sl=None,
+            tp=None,
+            r_multiple=0.0,
+            reason=(
+                f"NO TRADE: 5m close inside EMA{ema_period} exit buffer "
+                f"({ema20_current:.2f} < {close:.2f} <= {ema20_current + exit_buffer:.2f}, buf={exit_buffer:.2f}). "
+                f"Holding any open SHORT to avoid fee-bleed whipsaws."
+            ),
+            checklist=checklist,
+            timestamp=str(df.index[-1]),
+            checklist_reasons={"ema20_crossover": "INSIDE_EXIT_BUFFER_HOLD_SHORT"},
+            strategy_name="EMA20_CROSSOVER",
+        )
     elif close < ema20_current:
+        # Respect ORB_SKIP_WEEKENDS for new entries (exits above are still allowed)
+        if getattr(cfg, "skip_weekends", False) and isinstance(df.index, pd.DatetimeIndex):
+            bar_dt = df.index[-1].tz_convert(ZoneInfo(cfg.timezone))
+            if bar_dt.weekday() >= 5:
+                return Signal(
+                    direction="NO TRADE",
+                    entry=None,
+                    sl=None,
+                    tp=None,
+                    r_multiple=0.0,
+                    reason=(
+                        f"NO TRADE: weekend session skipped (ORB_SKIP_WEEKENDS=true, "
+                        f"{bar_dt.strftime('%A')} in {cfg.timezone})."
+                    ),
+                    checklist=checklist,
+                    timestamp=str(df.index[-1]),
+                    checklist_reasons={"ema20_crossover": "WEEKEND_SKIPPED"},
+                    strategy_name="EMA20_CROSSOVER",
+                )
+
+        # Chop / volatility entry filter: require ATR(14) >= $1.50 and negative EMA20 slope
+        if has_ohlc and atr < min_atr_entry:
+            return Signal(
+                direction="NO TRADE",
+                entry=None,
+                sl=None,
+                tp=None,
+                r_multiple=0.0,
+                reason=(
+                    f"NO TRADE: low-volatility chop filter blocked SHORT "
+                    f"(5m ATR({atr_period})=${atr:.2f} < ${min_atr_entry:.2f})."
+                ),
+                checklist=checklist,
+                timestamp=str(df.index[-1]),
+                checklist_reasons={"ema20_crossover": "LOW_VOLATILITY_CHOP"},
+                strategy_name="EMA20_CROSSOVER",
+            )
+        if ema20_slope >= 0:
+            return Signal(
+                direction="NO TRADE",
+                entry=None,
+                sl=None,
+                tp=None,
+                r_multiple=0.0,
+                reason=(
+                    f"NO TRADE: EMA{ema_period} slope is not negative "
+                    f"({ema20_slope:+.4f} >= 0); skipping counter-drift SHORT."
+                ),
+                checklist=checklist,
+                timestamp=str(df.index[-1]),
+                checklist_reasons={"ema20_crossover": "EMA20_SLOPE_NOT_NEGATIVE"},
+                strategy_name="EMA20_CROSSOVER",
+            )
+
         direction = "SHORT"
         is_crossover = prev_close >= ema20_prev
 
@@ -268,19 +364,7 @@ def evaluate_ema20_crossover(
         if vol_ratio >= 1.0:
             checklist["volume_ok"] = True
 
-    atr_period = getattr(cfg, 'atr_period', 14) if hasattr(cfg, 'atr_period') else 14
-    if "High" in df.columns and "Low" in df.columns and "Close" in df.columns:
-        highs = df["High"]
-        lows = df["Low"]
-        closes = df["Close"]
-        prev_closes = closes.shift(1)
-        tr = pd.DataFrame({
-            'tr1': highs - lows,
-            'tr2': (highs - prev_closes).abs(),
-            'tr3': (lows - prev_closes).abs()
-        }).max(axis=1)
-        atr = tr.rolling(window=atr_period, min_periods=1).mean().iloc[-1]
-
+    if has_ohlc:
         entry = close
         sl_distance = max(atr * 1.5, entry * 0.0015)
         if direction == "LONG":
