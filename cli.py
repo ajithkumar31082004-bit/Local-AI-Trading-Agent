@@ -521,7 +521,8 @@ def main():
 
                     # Publish active runner heartbeat for dashboard telemetry
                     try:
-                        live_status_path = Path("data") / "paper_forward_24h_live_status.json"
+                        status_env = os.getenv("LIVE_STATUS_PATH", "").strip()
+                        live_status_path = Path(status_env) if status_env else (Path("data") / "paper_forward_24h_live_status.json")
                         live_status_data = {
                             "updated_at": datetime.now(timezone.utc).isoformat(),
                             "ws_connected": True,

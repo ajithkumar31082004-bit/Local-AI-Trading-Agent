@@ -122,8 +122,8 @@ class ORBSettings:
     profit_lock_r: float = _float("PROFIT_LOCK_R", 0.75)
     close_at_eod: Optional[bool] = None
     long_only: bool = os.getenv("STRATEGY_LONG_ONLY", "false").lower() == "true"
-    state_path: Path = ROOT / "data" / "orb_risk_state.json"
-    journal_path: Path = ROOT / "data" / "orb_journal.sqlite3"
+    state_path: Path = Path(os.getenv("ORB_STATE_PATH", "").strip() or (ROOT / "data" / "orb_risk_state.json"))
+    journal_path: Path = Path(os.getenv("ORB_JOURNAL_PATH", "").strip() or (ROOT / "data" / "orb_journal.sqlite3"))
     api_base_url: str = os.getenv("ORB_DELTA_API_BASE_URL", os.getenv("DELTA_EXCHANGE_BASE_URL", "https://api.india.delta.exchange")).rstrip("/").replace("https://india.delta.exchange", "https://api.india.delta.exchange")
     # repr=False: never let print(cfg) / logging / tracebacks expose credentials.
     api_key: str = field(default_factory=lambda: os.getenv("DELTA_EXCHANGE_API_KEY", ""), repr=False)

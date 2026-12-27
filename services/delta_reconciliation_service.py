@@ -39,8 +39,12 @@ class DeltaReconciliationService:
     """Manages transactional SQLite storage for live orders and reconciles with Delta Exchange."""
 
     def __init__(self, db_path: Optional[Path] = None, cfg: Optional[ORBSettings] = None):
+        import os
         self.cfg = cfg or default_orb_settings
-        self.db_path = Path(db_path or (self.cfg.journal_path.parent / "orb_live_orders.sqlite3"))
+        env_rec = os.getenv("ORB_RECONCILIATION_DB_PATH", "").strip()
+        self.db_path = Path(
+            db_path or (Path(env_rec) if env_rec else (self.cfg.journal_path.parent / "orb_live_orders.sqlite3"))
+        )
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 

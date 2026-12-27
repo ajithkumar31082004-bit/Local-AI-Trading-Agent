@@ -156,8 +156,10 @@ class TradeAnalysisJournal:
         env_path = os.getenv("ORB_JOURNAL_PATH", "").strip()
         resolved = Path(path) if path is not None else (Path(env_path) if env_path else Path(settings.journal_path))
         self.path = resolved
-        self.trade_log_path = self.path.parent / "trade_history.jsonl"
+        jsonl_env = os.getenv("TRADE_HISTORY_JSONL_PATH", "").strip()
+        self.trade_log_path = Path(jsonl_env) if jsonl_env else (self.path.parent / "trade_history.jsonl")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.trade_log_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     def _append_trade_jsonl(self, event: str, payload: Dict[str, Any]) -> None:
