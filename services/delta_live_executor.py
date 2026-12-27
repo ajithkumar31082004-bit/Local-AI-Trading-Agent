@@ -428,10 +428,10 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 "details": {"diagnostic_code": "QUALITY_BELOW_MINIMUM"},
             }
 
-        # Strict SHORT-ONLY safety guard for EMA20_CROSSOVER: never open LONG under any circumstance
-        if strategy_name in {"EMA20", "EMA20_CROSSOVER"}:
+        # Strict SHORT-ONLY safety guard for EMA20_CROSSOVER and EMA9_21_FVG: never open LONG
+        if strategy_name in {"EMA20", "EMA20_CROSSOVER", "EMA9_21_FVG"}:
             if clean_dir == "LONG":
-                logger.warning("Blocked LONG order in strict SHORT-ONLY EMA20_CROSSOVER mode.")
+                logger.warning("Blocked LONG order in strict SHORT-ONLY %s mode.", strategy_name)
                 return {
                     "success": False,
                     "error": "Strict SHORT-ONLY mode: LONG positions are prohibited under all circumstances.",
@@ -781,6 +781,8 @@ class DeltaLiveExecutor(BaseExecutionEngine):
     def manage_open_positions(self, current_price: float) -> Optional[str]:
         """Audit live position excursion and ratchet stop-loss to Breakeven when reaching threshold R."""
         if not getattr(self.cfg, "enable_multi_stage_exits", True):
+            return None
+        if str(getattr(self.cfg, "strategy_type", "")).upper() == "EMA9_21_FVG":
             return None
 
         be_trigger_r = float(getattr(self.cfg, "breakeven_trigger_r", 0.8))
