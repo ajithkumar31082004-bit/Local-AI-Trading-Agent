@@ -496,6 +496,17 @@ def main():
                                     f"({ct.get('realized_r', 0.0):+.2f}R) via {ct.get('exit_reason')}\n"
                                     f"  Review: {ct.get('post_trade_review')}"
                                 )
+                            try:
+                                from services.paper_milestone import check_and_notify_paper_milestone
+
+                                ms_res = check_and_notify_paper_milestone(journal=TradeAnalysisJournal())
+                                if ms_res.get("triggered"):
+                                    print(
+                                        f"\n*** [PAPER MILESTONE] Reached {ms_res['closed_count']}/{ms_res['target']} "
+                                        f"closed paper trades! (email={ms_res['email_sent']}, telegram={ms_res['telegram_sent']}) ***"
+                                    )
+                            except Exception as ms_exc:
+                                print(f"\n[{now_dt.strftime('%H:%M:%S')}] Milestone check skipped: {ms_exc}")
                         sig = show_signal(frame, args.equity, reserve_alert=True, strategy=args.strategy)
                         if sig.direction in {"LONG", "SHORT"}:
                             if sig.direction != last_direction:

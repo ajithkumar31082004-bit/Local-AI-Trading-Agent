@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -991,3 +991,23 @@ def get_service_logs(
         "lines": filtered[-limit:],
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/paper", response_class=HTMLResponse)
+def get_paper_dashboard() -> HTMLResponse:
+    """Serve the mobile-friendly paper trading dashboard (data requires Bearer API key)."""
+    from services.paper_dashboard import PAPER_DASHBOARD_HTML
+
+    return HTMLResponse(content=PAPER_DASHBOARD_HTML)
+
+
+@app.get("/api/paper/summary")
+def get_paper_summary_endpoint(
+    recent_limit: int = Query(25, ge=1, le=200),
+    token: str = Depends(verify_monitoring_auth),
+) -> Dict[str, Any]:
+    """Return authenticated paper-mode summary, trade list, and 30-trade milestone progress."""
+    from services.paper_milestone import get_paper_summary
+
+    return get_paper_summary(recent_limit=recent_limit)
+
