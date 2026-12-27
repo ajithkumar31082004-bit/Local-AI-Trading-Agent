@@ -113,7 +113,10 @@ class ORBSettings:
     # Set DELTA_APPLY_GST=false to opt out.
     apply_gst: bool = os.getenv("DELTA_APPLY_GST", "true").lower() == "true"
     enable_multi_stage_exits: bool = os.getenv("ENABLE_MULTI_STAGE_EXITS", "false").lower() == "true"
-    breakeven_trigger_r: float = _float("BREAKEVEN_TRIGGER_R", 1.0)
+    breakeven_trigger_r: float = _float("BREAKEVEN_TRIGGER_R", 0.8)
+    enable_stagnant_breakeven: bool = os.getenv("ENABLE_STAGNANT_BREAKEVEN", "false").lower() == "true"
+    ema20_exit_confirm_bars: int = _int("EMA20_EXIT_CONFIRM_BARS", 2)
+    ema20_min_15m_adx: float = _float("EMA20_MIN_15M_ADX", 20.0)
     exit_trail_mode: str = os.getenv("EXIT_TRAIL_MODE", "LADDER").upper()
     profit_lock_trigger_r: float = _float("PROFIT_LOCK_TRIGGER_R", 1.5)
     profit_lock_r: float = _float("PROFIT_LOCK_R", 0.75)

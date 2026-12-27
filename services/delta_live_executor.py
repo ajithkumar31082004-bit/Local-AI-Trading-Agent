@@ -879,7 +879,19 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                     risk_dist = max(sign * (entry_price - current_sl), 1.0)
                 excursion = sign * (current_price - entry_price)
                 r_achieved = excursion / risk_dist
-                is_stagnant_in_profit = (age_minutes >= 45.0 and r_achieved >= 0.20)
+                enable_stag_be = bool(getattr(self.cfg, "enable_stagnant_breakeven", False))
+                is_stagnant_in_profit = enable_stag_be and (age_minutes >= 45.0 and r_achieved >= 0.20)
+
+                # Fee-aware breakeven offset: covers round-trip fees (incl. GST if enabled) + spread + slippage
+                fee_pct_rt = 2.0 * float(getattr(self.cfg, "fee_pct_per_side", 0.012))
+                if getattr(self.cfg, "apply_gst", True):
+                    fee_pct_rt *= (1.0 + float(getattr(self.cfg, "gst_rate_pct", 18.0)) / 100.0)
+                total_cost_pct = (
+                    fee_pct_rt
+                    + float(getattr(self.cfg, "spread_pct_round_trip", 0.005))
+                    + float(getattr(self.cfg, "slippage_pct_round_trip", 0.005))
+                ) / 100.0
+                be_offset = max(0.10, entry_price * total_cost_pct)
 
                 target_sl = None
                 target_stage = 0
@@ -914,9 +926,10 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                     target_stage = 2
                     stage_desc = f"Ratcheted {side_label} Stop-Loss to Lock +0.40R Profit (${target_sl:.2f})"
                 elif (r_achieved >= be_trigger_r or is_stagnant_in_profit) and current_stage < 1:
-                    target_sl = round(entry_price + sign * 0.10, 2)
-                    target_stage = 1
-                    stage_desc = f"Ratcheted {side_label} Stop-Loss to Breakeven (${target_sl:.2f})"
+                    if excursion >= be_offset + 0.05:
+                        target_sl = round(entry_price + sign * be_offset, 2)
+                        target_stage = 1
+                        stage_desc = f"Ratcheted {side_label} Stop-Loss to Fee-Aware Breakeven (${target_sl:.2f}, offset=${be_offset:.2f})"
 
                 # Guard target_sl BEFORE comparing: for a LONG (size > 0) the old
                 # one-liner evaluated `None > current_sl + 0.05` whenever no
