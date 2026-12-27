@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +69,25 @@ def _save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
         raise
 
 
+def _read_trades_readonly(db_path: Path, limit: int = 500) -> List[Dict[str, Any]]:
+    """Read trades from SQLite without mutating WAL/schema (safe under ProtectSystem=strict)."""
+    if not db_path.exists():
+        return []
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        cur = conn.execute(
+            "SELECT * FROM trade_analysis ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
 def get_paper_summary(
     journal: Optional[TradeAnalysisJournal] = None,
     target_trades: Optional[int] = None,
@@ -76,12 +96,14 @@ def get_paper_summary(
     recent_limit: int = 25,
 ) -> Dict[str, Any]:
     """Compute paper-mode performance metrics, strategy breakdown, and milestone progress."""
-    tj = journal or TradeAnalysisJournal()
     target = _get_target_trades(target_trades)
     ms_path = Path(state_path) if state_path is not None else DEFAULT_MILESTONE_STATE_PATH
     hb_path = Path(status_path) if status_path is not None else DEFAULT_HEARTBEAT_PATH
 
-    all_trades = tj.recent_trades(limit=500)
+    if journal is not None:
+        all_trades = journal.recent_trades(limit=500)
+    else:
+        all_trades = _read_trades_readonly(DATA_DIR / "orb_journal.sqlite3", limit=500)
     paper_trades = [
         t for t in all_trades
         if str(t.get("mode") or "").upper() in {"PAPER", "ALERT_ONLY"}

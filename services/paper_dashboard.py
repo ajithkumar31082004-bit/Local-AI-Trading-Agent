@@ -215,8 +215,12 @@ PAPER_DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     @container (width < 600px) {
-      table, thead, tbody, tr, th, td {
+      table, caption, thead, tbody, tr, th, td {
         display: block;
+      }
+      caption {
+        inline-size: 100%;
+        white-space: normal;
       }
       thead {
         display: none;
