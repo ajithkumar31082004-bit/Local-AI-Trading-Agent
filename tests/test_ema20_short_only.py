@@ -180,10 +180,13 @@ def test_skip_hours_ist_blocks_afternoon_entry_but_allows_exit():
 
 
 def test_fixed_sl_usd_sets_exact_stop_distance():
-    cfg = _make_cfg(ema20_fixed_sl_usd=10.0)
+    cfg = _make_cfg(ema20_fixed_sl_usd=10.0, enable_multi_stage_exits=False)
     df = _make_df([3628.0] * 30 + [3625.5, 3624.0], spread=1.5)
     sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
     assert sig.direction == "SHORT"
     assert pytest.approx(sig.sl - sig.entry, abs=0.01) == 10.0
+    assert "Why taken:" in sig.reason
+    assert "fixed $10.00 SL" in sig.reason
+    assert "no trailing" in sig.reason
 
 

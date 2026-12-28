@@ -402,6 +402,7 @@ def evaluate_ema20_crossover(
             )
 
         # Completed 15m ADX(14) >= 20 chop filter (zero look-ahead via shift(1))
+        adx_15m_val: Optional[float] = None
         if has_ohlc and min_15m_adx > 0 and isinstance(df.index, pd.DatetimeIndex):
             r15 = df.resample("15min").agg({
                 "Open": "first", "High": "max", "Low": "min", "Close": "last"
@@ -424,6 +425,8 @@ def evaluate_ema20_crossover(
                 adx15_series = dx.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
                 # Use last COMPLETED 15m bar (shift 1) to prevent look-ahead
                 adx_15m = float(adx15_series.iloc[-2])
+                if pd.notna(adx_15m):
+                    adx_15m_val = adx_15m
                 if pd.notna(adx_15m) and adx_15m < min_15m_adx:
                     return Signal(
                         direction="NO TRADE",
@@ -574,6 +577,19 @@ def evaluate_ema20_crossover(
         quality_score += 0.07
     quality_score = min(1.0, round(quality_score, 2))
 
+    ext_str = f"{((ema20_current - close) / atr):.2f}" if (has_ohlc and atr > 1e-9) else "n/a"
+    vol_str = f"{(vol / max(vol_avg, 1e-6)):.2f}x" if (vol is not None and vol_avg is not None) else "n/a"
+    adx_str = f"{adx_15m_val:.1f}" if adx_15m_val is not None else "n/a"
+    hr_str = df.index[-1].tz_convert(ZoneInfo(cfg.timezone)).strftime("%H:%M") if isinstance(df.index, pd.DatetimeIndex) else "n/a"
+    fixed_sl_cfg = float(getattr(cfg, "ema20_fixed_sl_usd", 0.0) or 0.0)
+    use_trailing = bool(getattr(cfg, "enable_multi_stage_exits", False))
+    if fixed_sl_cfg > 0 and not use_trailing:
+        sl_desc = f"fixed ${abs(sl - entry):.2f} SL ({sl:.2f}, no trailing)"
+    elif not use_trailing:
+        sl_desc = f"fixed ATR SL ({sl:.2f}, no trailing)"
+    else:
+        sl_desc = f"trailing SL ({str(getattr(cfg, 'exit_trail_mode', 'LADDER')).upper()}, initial {sl:.2f})"
+
     return Signal(
         direction=direction,
         entry=round(entry, 4),
@@ -584,7 +600,9 @@ def evaluate_ema20_crossover(
             f"EMA{ema_period} 5m close {'above' if direction == 'LONG' else 'below'} "
             f"({close:.2f} {'>' if direction == 'LONG' else '<'} {ema20_current:.2f})"
             f"{' [CROSSOVER]' if is_crossover else ''}. "
-            f"Strict SHORT-ONLY {direction} with dynamic trailing SL (initial {sl:.2f}, lock {stepped_price:.2f})."
+            f"Why taken: ext={ext_str} ATR, slope={ema20_slope:+.4f}, vol={vol_str}, "
+            f"15m_ADX={adx_str}, ATR5=${atr:.2f}, time={hr_str} {cfg.timezone}. "
+            f"Strict SHORT-ONLY {direction} with {sl_desc}, TP={target_price:.2f} ({net_r:.2f}R)."
         ),
         checklist=checklist,
         timestamp=str(df.index[-1]),
