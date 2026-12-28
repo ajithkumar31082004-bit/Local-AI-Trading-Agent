@@ -765,6 +765,7 @@ def test_reconcile_simulated_alert_trades_supports_multi_stage_exits(tmp_path, m
     cfg = ORBSettings(
         mode="ALERT_ONLY",
         enable_multi_stage_exits=True,
+        exit_trail_mode="LADDER",
         breakeven_trigger_r=0.8,
         state_path=tmp_path / "risk.json",
         journal_path=tmp_path / "journal.sqlite3",
