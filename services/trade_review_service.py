@@ -535,11 +535,26 @@ def reconcile_simulated_alert_trades(
         if sub.empty:
             continue
 
+        strategy_name = str(trade.get("strategy_name") or getattr(cfg, "strategy_type", "")).upper()
         risk_dist = abs(entry_px - sl_px)
         active_sl = sl_px
         current_stage = 0
-        multi_stage = bool(getattr(cfg, "enable_multi_stage_exits", False))
-        be_trigger_r = float(getattr(cfg, "breakeven_trigger_r", 1.0))
+        # Match DeltaLiveExecutor: EMA9_21_FVG uses fixed 2.5R TP with trailing SL disabled.
+        multi_stage = bool(getattr(cfg, "enable_multi_stage_exits", False)) and strategy_name != "EMA9_21_FVG"
+        be_trigger_r = float(getattr(cfg, "breakeven_trigger_r", 0.8))
+        enable_stag_be = bool(getattr(cfg, "enable_stagnant_breakeven", False))
+        trail_mode = str(getattr(cfg, "exit_trail_mode", "LADDER")).upper()
+        lock_trigger = float(getattr(cfg, "profit_lock_trigger_r", 1.5))
+        lock_r = float(getattr(cfg, "profit_lock_r", 0.75))
+        fee_pct_rt = 2.0 * float(getattr(cfg, "fee_pct_per_side", 0.012))
+        if getattr(cfg, "apply_gst", True):
+            fee_pct_rt *= 1.0 + float(getattr(cfg, "gst_rate_pct", 18.0)) / 100.0
+        total_cost_pct = (
+            fee_pct_rt
+            + float(getattr(cfg, "spread_pct_round_trip", 0.005))
+            + float(getattr(cfg, "slippage_pct_round_trip", 0.005))
+        ) / 100.0
+        be_offset = max(0.10, entry_px * total_cost_pct)
         sign = 1.0 if direction == "LONG" else -1.0
         best_fav = 0.0
         exit_price: Optional[float] = None
@@ -580,8 +595,18 @@ def reconcile_simulated_alert_trades(
                 if bar_dt and bar_dt.tzinfo is None:
                     bar_dt = bar_dt.replace(tzinfo=timezone.utc)
                 age_minutes = ((bar_dt - start_dt).total_seconds() / 60.0) if bar_dt else 0.0
-                is_stagnant_in_profit = (age_minutes >= 45.0 and r_achieved >= 0.20)
-                if r_achieved >= 1.8 and current_stage < 4:
+                is_stagnant_in_profit = enable_stag_be and (age_minutes >= 45.0 and r_achieved >= 0.20)
+                if trail_mode == "PROFIT_LOCK":
+                    if r_achieved >= lock_trigger and current_stage < 4:
+                        current_stage = 4
+                        active_sl = round(entry_px + sign * (lock_r * risk_dist), 2)
+                elif r_achieved >= 2.0:
+                    locked_r = round(r_achieved - 0.50, 2)
+                    cand_sl = round(entry_px + sign * (locked_r * risk_dist), 2)
+                    if (direction == "LONG" and cand_sl > active_sl + 0.05) or (direction == "SHORT" and cand_sl < active_sl - 0.05):
+                        active_sl = cand_sl
+                        current_stage = max(current_stage, 5)
+                elif r_achieved >= 1.8 and current_stage < 4:
                     current_stage = 4
                     active_sl = round(entry_px + sign * (1.30 * risk_dist), 2)
                 elif r_achieved >= 1.4 and current_stage < 3:
@@ -591,8 +616,9 @@ def reconcile_simulated_alert_trades(
                     current_stage = 2
                     active_sl = round(entry_px + sign * (0.40 * risk_dist), 2)
                 elif (r_achieved >= be_trigger_r or is_stagnant_in_profit) and current_stage < 1:
-                    current_stage = 1
-                    active_sl = round(entry_px + sign * 0.10, 2)
+                    if fav >= be_offset + 0.05:
+                        current_stage = 1
+                        active_sl = round(entry_px + sign * be_offset, 2)
 
         if exit_price is None or exit_reason is None:
             continue

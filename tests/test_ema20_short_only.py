@@ -31,6 +31,8 @@ def _make_cfg(**overrides):
         "ema20_min_atr_usd": 1.50,
         "ema20_exit_confirm_bars": 2,
         "ema20_min_15m_adx": 20.0,
+        "ema20_max_extension_atr": 1.5,
+        "ema20_min_volume_ratio": 1.0,
         "enable_stagnant_breakeven": False,
         "breakeven_trigger_r": 0.8,
     }
@@ -38,7 +40,7 @@ def _make_cfg(**overrides):
     return SimpleNamespace(**base)
 
 
-def _make_df(closes, spread=1.5, start="2026-12-28 10:00"):
+def _make_df(closes, spread=1.5, start="2026-12-28 10:00", volumes=None):
     """Default start is Monday 2026-12-28 (weekday)."""
     idx = pd.date_range(start, periods=len(closes), freq="5min", tz="UTC")
     return pd.DataFrame(
@@ -47,7 +49,7 @@ def _make_df(closes, spread=1.5, start="2026-12-28 10:00"):
             "High": [c + spread for c in closes],
             "Low": [c - spread for c in closes],
             "Close": closes,
-            "Volume": [20000] * len(closes),
+            "Volume": volumes if volumes is not None else [20000] * len(closes),
         },
         index=idx,
     )
@@ -55,10 +57,11 @@ def _make_df(closes, spread=1.5, start="2026-12-28 10:00"):
 
 def test_short_entry_passes_with_sufficient_atr_and_negative_slope():
     cfg = _make_cfg()
-    df = _make_df([3628.0] * 30 + [3624.0, 3620.0], spread=1.5)
+    # Close 3624.0 is ~1.1 ATR below EMA20 (~3627.3), within the 1.5 ATR extension cap
+    df = _make_df([3628.0] * 30 + [3625.5, 3624.0], spread=1.5)
     sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
     assert sig.direction == "SHORT"
-    min_floor = round(3620.0 * 0.0015, 4)
+    min_floor = round(3624.0 * 0.0015, 4)
     assert (sig.sl - sig.entry) >= min_floor - 1e-3
     assert sig.sl > sig.entry > sig.tp
 
@@ -140,3 +143,23 @@ def test_fee_aware_breakeven_offset_covers_gst_fees_and_slippage():
     assert pytest.approx(be_offset, abs=0.01) == 1.39
     # Short breakeven stop is below entry by ~$1.39 (not just $0.10)
     assert round(entry - be_offset, 2) == 3625.61
+
+
+def test_extension_cap_blocks_overextended_short():
+    cfg = _make_cfg(ema20_max_extension_atr=1.5)
+    # Close 3620.0 is ~2.3+ ATR below EMA20 (~3627.1, ATR ~3.0) -> blocked
+    df = _make_df([3628.0] * 30 + [3624.0, 3620.0], spread=1.5)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "OVEREXTENDED_BELOW_EMA20"
+
+
+def test_volume_ratio_gate_blocks_low_volume_short():
+    cfg = _make_cfg(ema20_max_extension_atr=1.5, ema20_min_volume_ratio=1.0)
+    # Last bar volume 10000 vs prior 20-bar avg 20000 -> 0.50x < 1.00x -> blocked
+    vols = [20000] * 31 + [10000]
+    df = _make_df([3628.0] * 30 + [3625.5, 3624.0], spread=1.5, volumes=vols)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "LOW_VOLUME_RATIO"
+

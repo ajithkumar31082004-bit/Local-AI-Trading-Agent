@@ -204,3 +204,152 @@ def test_executor_short_only_and_trailing_sl_disabled(tmp_path):
     mock_acc._fetch_open_positions = MagicMock(return_value={"success": True, "result": [{"size": -2, "entry_price": 3620.0}]})
     assert ex.manage_open_positions(3600.0) is None
     assert not mock_acc._fetch_open_positions.called
+
+
+def test_paper_simulator_disables_trailing_and_be_for_ema9_21_fvg(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from journal.trade_analysis import TradeAnalysisJournal
+    from services.trade_review_service import reconcile_simulated_alert_trades
+
+    cfg = _make_cfg(
+        mode="PAPER",
+        strategy_type="EMA9_21_FVG",
+        enable_multi_stage_exits=True,
+        exit_trail_mode="PROFIT_LOCK",
+        enable_stagnant_breakeven=False,
+        breakeven_trigger_r=0.8,
+        journal_path=tmp_path / "fvg_paper.sqlite3",
+        state_path=tmp_path / "fvg_risk.json",
+    )
+    tj = TradeAnalysisJournal(path=cfg.journal_path)
+    t0 = datetime(2026, 12, 28, 10, 0, tzinfo=timezone.utc)
+    tj.record_trade_entry(
+        client_order_id="PAPER_FVG_1",
+        candle_timestamp=t0.isoformat(),
+        entry_timestamp=t0.isoformat(),
+        mode="PAPER",
+        symbol="XAUTUSD",
+        strategy_name="EMA9_21_FVG",
+        direction="SHORT",
+        entry_price=3620.0,
+        actual_entry_price=3620.0,
+        stop_loss=3630.0,
+        take_profit=3593.6,
+        expected_r=2.5,
+        lots=1,
+        risk_usd=0.011,
+        account_equity_entry=10000.0,
+    )
+    # Bar 1 hits +1.6R (would trigger PROFIT_LOCK/BE if enabled), Bar 2 retraces to entry (must NOT exit), Bar 3 hits fixed 2.5R TP
+    bars = pd.DataFrame(
+        {
+            "Open": [3620.0, 3618.0, 3606.0, 3618.0],
+            "High": [3621.0, 3619.0, 3622.0, 3619.0],
+            "Low": [3619.0, 3604.0, 3605.0, 3592.0],
+            "Close": [3620.0, 3605.0, 3620.0, 3593.0],
+            "Volume": [1000.0] * 4,
+        },
+        index=pd.DatetimeIndex([t0 + timedelta(minutes=5 * i) for i in range(4)], tz="UTC"),
+    )
+    closed = reconcile_simulated_alert_trades(bars, journal=tj, cfg=cfg, mode="PAPER", send_notifications=False)
+    assert len(closed) == 1
+    assert closed[0]["exit_reason"] == "TAKE_PROFIT"
+    assert closed[0]["exit_price"] == pytest.approx(3593.6)
+
+
+def test_paper_simulator_honors_profit_lock_and_fee_aware_be(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from journal.trade_analysis import TradeAnalysisJournal
+    from services.trade_review_service import reconcile_simulated_alert_trades
+
+    cfg = _make_cfg(
+        mode="PAPER",
+        strategy_type="EMA20_CROSSOVER",
+        enable_multi_stage_exits=True,
+        exit_trail_mode="PROFIT_LOCK",
+        profit_lock_trigger_r=1.5,
+        profit_lock_r=0.75,
+        enable_stagnant_breakeven=False,
+        breakeven_trigger_r=0.8,
+        journal_path=tmp_path / "ema20_paper.sqlite3",
+        state_path=tmp_path / "ema20_risk.json",
+    )
+    tj = TradeAnalysisJournal(path=cfg.journal_path)
+    t0 = datetime(2026, 12, 28, 10, 0, tzinfo=timezone.utc)
+    tj.record_trade_entry(
+        client_order_id="PAPER_EMA20_PL",
+        candle_timestamp=t0.isoformat(),
+        entry_timestamp=t0.isoformat(),
+        mode="PAPER",
+        symbol="XAUTUSD",
+        strategy_name="EMA20_CROSSOVER",
+        direction="SHORT",
+        entry_price=3620.0,
+        actual_entry_price=3620.0,
+        stop_loss=3630.0,
+        take_profit=3593.6,
+        expected_r=2.5,
+        lots=1,
+        risk_usd=0.011,
+        account_equity_entry=10000.0,
+    )
+    # Bar 1 reaches +1.6R (locks +0.75R = 3612.50 in PROFIT_LOCK mode), Bar 2 pulls back above 3612.50
+    bars = pd.DataFrame(
+        {
+            "Open": [3620.0, 3618.0, 3606.0],
+            "High": [3621.0, 3619.0, 3614.0],
+            "Low": [3619.0, 3604.0, 3605.0],
+            "Close": [3620.0, 3605.0, 3613.5],
+            "Volume": [1000.0] * 3,
+        },
+        index=pd.DatetimeIndex([t0 + timedelta(minutes=5 * i) for i in range(3)], tz="UTC"),
+    )
+    closed = reconcile_simulated_alert_trades(bars, journal=tj, cfg=cfg, mode="PAPER", send_notifications=False)
+    assert len(closed) == 1
+    assert closed[0]["exit_reason"] == "TRAILING_SL"
+    assert closed[0]["exit_price"] == pytest.approx(3612.50)
+
+    # Also verify LADDER mode uses fee-aware BE offset (~$1.39 below 3620 = 3618.61), not $0.10
+    cfg_ladder = _make_cfg(
+        mode="PAPER",
+        strategy_type="EMA20_CROSSOVER",
+        enable_multi_stage_exits=True,
+        exit_trail_mode="LADDER",
+        enable_stagnant_breakeven=False,
+        breakeven_trigger_r=0.8,
+        journal_path=tmp_path / "ema20_ladder.sqlite3",
+        state_path=tmp_path / "ema20_ladder_risk.json",
+    )
+    tj2 = TradeAnalysisJournal(path=cfg_ladder.journal_path)
+    tj2.record_trade_entry(
+        client_order_id="PAPER_EMA20_BE",
+        candle_timestamp=t0.isoformat(),
+        entry_timestamp=t0.isoformat(),
+        mode="PAPER",
+        symbol="XAUTUSD",
+        strategy_name="EMA20_CROSSOVER",
+        direction="SHORT",
+        entry_price=3620.0,
+        actual_entry_price=3620.0,
+        stop_loss=3630.0,
+        take_profit=3593.6,
+        expected_r=2.5,
+        lots=1,
+        risk_usd=0.011,
+        account_equity_entry=10000.0,
+    )
+    bars_be = pd.DataFrame(
+        {
+            "Open": [3620.0, 3618.0, 3614.0],
+            "High": [3621.0, 3619.0, 3619.5],
+            "Low": [3619.0, 3611.5, 3613.0],
+            "Close": [3620.0, 3612.0, 3619.0],
+            "Volume": [1000.0] * 3,
+        },
+        index=pd.DatetimeIndex([t0 + timedelta(minutes=5 * i) for i in range(3)], tz="UTC"),
+    )
+    closed_be = reconcile_simulated_alert_trades(bars_be, journal=tj2, cfg=cfg_ladder, mode="PAPER", send_notifications=False)
+    assert len(closed_be) == 1
+    assert closed_be[0]["exit_reason"] == "BREAKEVEN_SL"
+    assert closed_be[0]["exit_price"] == pytest.approx(3618.61, abs=0.02)
+

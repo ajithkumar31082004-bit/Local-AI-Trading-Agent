@@ -194,6 +194,31 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                     tj = TradeAnalysisJournal()
                     if tj.get_open_trades(symbol=settings.symbol, mode=settings.mode):
                         print(f"\n[INFO] Simulated {settings.mode} position already open; skipping new simulated entry.")
+                    elif (
+                        chosen_strat == "EMA9_21_FVG"
+                        and any(
+                            str(t.get("mode") or "").upper() == settings.mode
+                            and str(t.get("symbol") or "").upper() == settings.symbol.upper()
+                            and str(t.get("strategy_name") or "").upper() == "EMA9_21_FVG"
+                            and abs(float(t.get("entry_price") or -1.0) - float(sig.entry or 0.0)) <= 0.05
+                            and abs(float(t.get("stop_loss") or -1.0) - float(sig.sl or 0.0)) <= 0.05
+                            and (
+                                (
+                                    (now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc))
+                                    - (
+                                        datetime.fromisoformat(str(t["entry_timestamp"]).replace("Z", "+00:00"))
+                                        if datetime.fromisoformat(str(t["entry_timestamp"]).replace("Z", "+00:00")).tzinfo is not None
+                                        else datetime.fromisoformat(str(t["entry_timestamp"]).replace("Z", "+00:00")).replace(tzinfo=timezone.utc)
+                                    )
+                                ).total_seconds()
+                                <= 24 * 300
+                                if t.get("entry_timestamp")
+                                else False
+                            )
+                            for t in tj.recent_trades(limit=10)
+                        )
+                    ):
+                        print(f"\n[INFO] Simulated {settings.mode} EMA9_21_FVG setup @ {sig.entry:.2f} already traded within last 24 bars; skipping duplicate re-entry.")
                     else:
                         try:
                             risk_state.reserve_trade(now)

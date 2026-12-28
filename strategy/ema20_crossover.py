@@ -221,7 +221,13 @@ def evaluate_ema20_crossover(
     ema20_slope_ref = float(ema20_series.iloc[-4]) if len(df) >= 4 else ema20_prev
     ema20_slope = ema20_current - ema20_slope_ref
 
-    vol_avg = float(df["Volume"].iloc[-20:].mean()) if vol is not None else None
+    if vol is not None:
+        if len(df) >= 21:
+            vol_avg = float(df["Volume"].iloc[-21:-1].mean())
+        else:
+            vol_avg = float(df["Volume"].iloc[:-1].mean()) if len(df) >= 2 else float(df["Volume"].mean())
+    else:
+        vol_avg = None
 
     atr_period = int(getattr(cfg, "atr_period", 14) or 14)
     has_ohlc = "High" in df.columns and "Low" in df.columns and "Close" in df.columns
@@ -409,6 +415,48 @@ def evaluate_ema20_crossover(
                         checklist_reasons={"ema20_crossover": "LOW_15M_ADX"},
                         strategy_name="EMA20_CROSSOVER",
                     )
+
+        # Max extension cap: avoid chasing stretched moves far below 5m EMA20
+        max_ext_atr = float(getattr(cfg, "ema20_max_extension_atr", 1.5))
+        if has_ohlc and max_ext_atr > 0 and atr > 1e-9:
+            ext_atr = (ema20_current - close) / atr
+            if ext_atr > max_ext_atr:
+                return Signal(
+                    direction="NO TRADE",
+                    entry=None,
+                    sl=None,
+                    tp=None,
+                    r_multiple=0.0,
+                    reason=(
+                        f"NO TRADE: price overextended below EMA{ema_period} "
+                        f"({ext_atr:.2f} ATR > {max_ext_atr:.2f} ATR); skipping chase SHORT."
+                    ),
+                    checklist=checklist,
+                    timestamp=str(df.index[-1]),
+                    checklist_reasons={"ema20_crossover": "OVEREXTENDED_BELOW_EMA20"},
+                    strategy_name="EMA20_CROSSOVER",
+                )
+
+        # Optional 5m volume participation gate (compared against strictly prior 20-bar avg)
+        min_vol_ratio = float(getattr(cfg, "ema20_min_volume_ratio", 0.0))
+        if min_vol_ratio > 0 and vol is not None and vol_avg is not None and vol_avg > 1e-9:
+            curr_vol_ratio = vol / vol_avg
+            if curr_vol_ratio < min_vol_ratio:
+                return Signal(
+                    direction="NO TRADE",
+                    entry=None,
+                    sl=None,
+                    tp=None,
+                    r_multiple=0.0,
+                    reason=(
+                        f"NO TRADE: 5m volume ratio too low for SHORT "
+                        f"({curr_vol_ratio:.2f}x < {min_vol_ratio:.2f}x prior 20-bar avg)."
+                    ),
+                    checklist=checklist,
+                    timestamp=str(df.index[-1]),
+                    checklist_reasons={"ema20_crossover": "LOW_VOLUME_RATIO"},
+                    strategy_name="EMA20_CROSSOVER",
+                )
 
         direction = "SHORT"
         is_crossover = prev_close >= ema20_prev
