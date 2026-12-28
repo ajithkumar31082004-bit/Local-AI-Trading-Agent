@@ -1,0 +1,16 @@
+[Unit]
+Description=Delta Trading Agent Read-Only Health & Risk Watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/Local-AI-Trading-Agent
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/home/ubuntu/Local-AI-Trading-Agent/.env
+ExecStart=/home/ubuntu/Local-AI-Trading-Agent/.venv/bin/python scripts/ec2_watchdog.py
+StandardOutput=append:/home/ubuntu/Local-AI-Trading-Agent/data/watchdog.log
+StandardError=append:/home/ubuntu/Local-AI-Trading-Agent/data/watchdog.log
