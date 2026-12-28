@@ -119,6 +119,8 @@ class ORBSettings:
     ema20_min_15m_adx: float = _float("EMA20_MIN_15M_ADX", 20.0)
     ema20_max_extension_atr: float = _float("EMA20_MAX_EXTENSION_ATR", 1.5)
     ema20_min_volume_ratio: float = _float("EMA20_MIN_VOLUME_RATIO", 0.0)
+    ema20_skip_hours_ist: str = os.getenv("EMA20_SKIP_HOURS_IST", "").strip()
+    ema20_fixed_sl_usd: float = _float("EMA20_FIXED_SL_USD", 0.0)
     exit_trail_mode: str = os.getenv("EXIT_TRAIL_MODE", "LADDER").upper()
     profit_lock_trigger_r: float = _float("PROFIT_LOCK_TRIGGER_R", 1.5)
     profit_lock_r: float = _float("PROFIT_LOCK_R", 0.75)

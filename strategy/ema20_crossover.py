@@ -342,6 +342,31 @@ def evaluate_ema20_crossover(
                     strategy_name="EMA20_CROSSOVER",
                 )
 
+        # Skip configured hours in cfg.timezone (e.g. "12,13,14,15,16,17" to avoid afternoon chop)
+        skip_hours_raw = str(getattr(cfg, "ema20_skip_hours_ist", "") or "").strip()
+        if skip_hours_raw and isinstance(df.index, pd.DatetimeIndex):
+            try:
+                skip_hours = {int(h.strip()) for h in skip_hours_raw.split(",") if h.strip() != ""}
+            except ValueError:
+                skip_hours = set()
+            bar_dt = df.index[-1].tz_convert(ZoneInfo(cfg.timezone))
+            if bar_dt.hour in skip_hours:
+                return Signal(
+                    direction="NO TRADE",
+                    entry=None,
+                    sl=None,
+                    tp=None,
+                    r_multiple=0.0,
+                    reason=(
+                        f"NO TRADE: session hour {bar_dt.hour:02d}:xx {cfg.timezone} skipped "
+                        f"(EMA20_SKIP_HOURS_IST={skip_hours_raw})."
+                    ),
+                    checklist=checklist,
+                    timestamp=str(df.index[-1]),
+                    checklist_reasons={"ema20_crossover": "SESSION_HOUR_SKIPPED"},
+                    strategy_name="EMA20_CROSSOVER",
+                )
+
         # Chop / volatility entry filter: require ATR(14) >= $1.50 and negative 3-bar EMA20 slope
         if has_ohlc and atr < min_atr_entry:
             return Signal(
@@ -485,7 +510,11 @@ def evaluate_ema20_crossover(
 
     if has_ohlc:
         entry = close
-        sl_distance = max(atr * 1.5, entry * 0.0015)
+        fixed_sl_usd = float(getattr(cfg, "ema20_fixed_sl_usd", 0.0) or 0.0)
+        if fixed_sl_usd > 0:
+            sl_distance = max(fixed_sl_usd, entry * 0.0015)
+        else:
+            sl_distance = max(atr * 1.5, entry * 0.0015)
         if direction == "LONG":
             sl = close - sl_distance
         else:

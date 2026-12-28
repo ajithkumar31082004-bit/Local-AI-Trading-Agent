@@ -163,3 +163,27 @@ def test_volume_ratio_gate_blocks_low_volume_short():
     assert sig.direction == "NO TRADE"
     assert sig.checklist_reasons.get("ema20_crossover") == "LOW_VOLUME_RATIO"
 
+
+def test_skip_hours_ist_blocks_afternoon_entry_but_allows_exit():
+    cfg = _make_cfg(ema20_skip_hours_ist="12,13,14,15,16,17", ema20_exit_confirm_bars=2)
+    # 07:00 UTC + 31*5m (155m) = 09:35 UTC = 15:05 IST (inside 12-17 IST afternoon window)
+    df_entry = _make_df([3628.0] * 30 + [3625.5, 3624.0], spread=1.5, start="2026-12-28 07:00")
+    sig_entry = evaluate_ema20_crossover(df_entry, cfg, equity=10000.0)
+    assert sig_entry.direction == "NO TRADE"
+    assert sig_entry.checklist_reasons.get("ema20_crossover") == "SESSION_HOUR_SKIPPED"
+
+    # 2 consecutive closes above buffer must STILL exit during skipped afternoon hours
+    df_exit = _make_df([3627.0] * 30 + [3631.0, 3632.0], spread=1.5, start="2026-12-28 07:00")
+    sig_exit = evaluate_ema20_crossover(df_exit, cfg, equity=10000.0)
+    assert sig_exit.direction == "NO TRADE"
+    assert sig_exit.checklist_reasons.get("ema20_crossover") == "CLOSE_ABOVE_EMA20_EXIT_SHORT"
+
+
+def test_fixed_sl_usd_sets_exact_stop_distance():
+    cfg = _make_cfg(ema20_fixed_sl_usd=10.0)
+    df = _make_df([3628.0] * 30 + [3625.5, 3624.0], spread=1.5)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "SHORT"
+    assert pytest.approx(sig.sl - sig.entry, abs=0.01) == 10.0
+
+
