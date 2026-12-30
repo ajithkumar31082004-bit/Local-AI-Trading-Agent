@@ -43,7 +43,14 @@ def get_mode_banner(mode: str, kill_switch: bool = False) -> str:
 
 
 
-def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: bool = False, strategy: Optional[str] = None):
+def show_signal(
+    frame: pd.DataFrame,
+    equity: float = 10000.0,
+    reserve_alert: bool = False,
+    strategy: Optional[str] = None,
+    pre_entry_gate=None,
+    extra_snapshot: Optional[Dict[str, Any]] = None,
+):
     chosen_strat = (strategy or getattr(settings, "strategy_type", "ORB")).upper()
     adaptive_context = None
     if chosen_strat == "EMA9_21_FVG":
@@ -146,6 +153,13 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
             print(f"\n[ERROR] Failed to close open SHORT on EMA20 exit: {exit_res['error']}")
 
     if sig.direction in {"LONG", "SHORT"}:
+        if pre_entry_gate is not None:
+            gate_ok, gate_reason = pre_entry_gate(sig.direction, float(sig.entry or 0.0))
+            if not gate_ok:
+                sig.direction, sig.entry, sig.sl, sig.tp, sig.r_multiple = "NO TRADE", None, None, None, 0.0
+                sig.reason = f"NO TRADE: {gate_reason}"
+                sig.checklist["risk_ok"] = False
+    if sig.direction in {"LONG", "SHORT"}:
         allowed, reason, guard_state = risk_state.can_trade(now)
         if not allowed:
             sig.direction, sig.entry, sig.sl, sig.tp, sig.r_multiple = "NO TRADE", None, None, None, 0.0
@@ -165,6 +179,10 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                     strategy_name=chosen_strat,
                     account_equity=effective_equity,
                 )
+                if extra_snapshot:
+                    snap = dict(trade_context.get("indicator_snapshot") or {})
+                    snap.update(extra_snapshot)
+                    trade_context["indicator_snapshot"] = snap
                 if chosen_strat == "EMA9_21_FVG":
                     trade_context["short_only"] = True
                     trade_context["strategy_name"] = "EMA9_21_FVG"
@@ -172,6 +190,7 @@ def show_signal(frame: pd.DataFrame, equity: float = 10000.0, reserve_alert: boo
                 elif chosen_strat in ("EMA20", "EMA20_CROSSOVER"):
                     trade_context["short_only"] = True
                     trade_context["strategy_name"] = "EMA20_CROSSOVER"
+                    trade_context["disable_trailing_sl"] = not bool(getattr(settings, "enable_multi_stage_exits", False))
                 if adaptive_context is not None:
                     trade_context["adaptive_context"] = adaptive_context
                 if settings.mode == "LIVE":
@@ -361,6 +380,17 @@ def main():
     watch.add_argument("--poll-seconds", type=int, default=60, help="Polling interval in seconds (minimum 10s)")
     watch.add_argument("--strategy", default=getattr(settings, "strategy_type", "PORTFOLIO"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT", "EMA20", "EMA20_CROSSOVER", "EMA9_21_FVG"], help="Strategy model to watch")
     watch.add_argument("--auto-retrain-hours", type=float, default=24.0, help="Self-retrain cadence in hours when watching ADAPTIVE/META (0 disables)")
+
+    # 2a. Phase 2 Real-Time WebSocket Runner (isolated from REST watch)
+    watch_ws = sub.add_parser("watch-ws", help="Real-time WebSocket runner (1m/5m/ticker/l2_orderbook) with gap-fill, REST fallback, spread gate, and USD news blackout")
+    watch_ws.add_argument("--candles", type=int, default=1200)
+    watch_ws.add_argument("--symbol", default=settings.symbol)
+    watch_ws.add_argument("--equity", type=float, default=10000.0)
+    watch_ws.add_argument("--strategy", default=getattr(settings, "strategy_type", "EMA20_CROSSOVER"), choices=["PORTFOLIO", "ADAPTIVE", "META", "ORB", "TREND", "TREND_FOLLOWING", "VWAP", "VWAP_EMA", "HTF_SWING_BREAKOUT", "EMA20", "EMA20_CROSSOVER", "EMA9_21_FVG"], help="Strategy model to watch")
+    watch_ws.add_argument("--fallback-poll-seconds", type=int, default=15, help="REST fallback polling interval when WebSocket is stale/disconnected")
+    watch_ws.add_argument("--max-spread-bps", type=float, default=float(getattr(settings, "ws_max_spread_bps", 5.0)), help="Pre-trade L2 orderbook max spread in bps")
+    watch_ws.add_argument("--news-buffer-minutes", type=int, default=int(getattr(settings, "news_blackout_buffer_minutes", 15)), help="USD High-Impact news blackout buffer (+/- minutes)")
+    watch_ws.add_argument("--disable-news-filter", action="store_true", help="Disable USD High-Impact news blackout even if enabled in env")
 
     # 2b. Real-time WebSocket Paper Trading Mode
     paper_cmd = sub.add_parser("paper-live", help="Start continuous real-time PAPER trading with live Delta Exchange WebSocket feed")
@@ -604,6 +634,184 @@ def main():
                 time.sleep(args.poll_seconds)
         except KeyboardInterrupt:
             print("\nContinuous polling stopped by user.")
+
+    elif args.command == "watch-ws":
+        from market_data.delta_live_feed import DeltaLiveMarketDataFeed
+        from market_data.news_provider import USDHighImpactNewsCache
+
+        watch_candles = max(int(args.candles), 1200)
+        fallback_sec = max(10, int(args.fallback_poll_seconds))
+        stale_sec = float(getattr(settings, "ws_stale_fallback_seconds", 15.0))
+        max_book_age = float(getattr(settings, "ws_book_max_age_seconds", 5.0))
+        max_spread_bps = float(args.max_spread_bps)
+        news_enabled = bool(getattr(settings, "enable_usd_news_blackout", False)) and not bool(getattr(args, "disable_news_filter", False))
+
+        print(
+            f"Starting Phase 2 WebSocket runner for {args.symbol} [Strategy: {args.strategy}] "
+            f"(max_spread_bps={max_spread_bps}, stale_fallback={stale_sec:.0f}s, news_blackout={news_enabled}). "
+            f"Press Ctrl+C to stop.\n{get_mode_banner(settings.mode, settings.kill_switch_active)}"
+        )
+
+        feed = DeltaLiveMarketDataFeed(symbol=args.symbol, product_id=settings.product_id, cfg=settings)
+        feed.start(bootstrap_lookback=watch_candles)
+
+        news_cache = None
+        if news_enabled:
+            news_cache = USDHighImpactNewsCache(cache_path=str(settings.news_blackout_cache_path))
+            news_cache.refresh_if_needed(force=True)
+            print(f"[NEWS] USD High-Impact blackout cache initialized: {news_cache.get_cache_summary()} (buffer=+/-{args.news_buffer_minutes}m, fail-open)")
+
+        last_timestamp = None
+        last_direction = None
+        last_rest_fetch = 0.0
+        last_status_write = 0.0
+        last_feed_mode = None
+        executor = DeltaLiveExecutor() if settings.mode == "LIVE" else None
+
+        try:
+            while True:
+                now_epoch = time.time()
+                now_dt = datetime.now(timezone.utc)
+                if news_cache is not None:
+                    news_cache.refresh_if_needed(now_epoch=now_epoch)
+
+                ws_healthy = feed.is_ws_healthy(stale_seconds=stale_sec, min_healthy_frames=2, now_epoch=now_epoch)
+                feed_mode = "WS" if ws_healthy else "REST_FALLBACK"
+                if feed_mode != last_feed_mode:
+                    print(f"\n[{now_dt.strftime('%H:%M:%S')}] [FEED_MODE] Switched to {feed_mode}")
+                    last_feed_mode = feed_mode
+
+                frame = pd.DataFrame()
+                cur_price = 0.0
+                try:
+                    if feed_mode == "WS":
+                        frame = feed.get_completed_5m_candles()
+                        cur_price = feed.get_latest_price()
+                        if cur_price <= 0 and not frame.empty:
+                            cur_price = float(frame["Close"].iloc[-1])
+                    else:
+                        if (now_epoch - last_rest_fetch) >= fallback_sec:
+                            frame = fetch_5m_candles(args.symbol, watch_candles)
+                            last_rest_fetch = now_epoch
+                            cur_price = float(frame["Close"].iloc[-1]) if not frame.empty else 0.0
+
+                    micro = feed.get_microstructure_snapshot(now_epoch=now_epoch)
+                    news_blocked, news_reason = (False, "disabled")
+                    if news_cache is not None:
+                        news_blocked, news_reason = news_cache.is_blacked_out(now_dt, buffer_minutes=args.news_buffer_minutes)
+
+                    cur_ts = str(frame.index[-1]) if not frame.empty else None
+                    if cur_ts and cur_ts != last_timestamp:
+                        last_timestamp = cur_ts
+                        print("\n" + "-" * 70)
+                        print(
+                            f"[{now_dt.strftime('%H:%M:%S')}] New completed 5m candle: {cur_ts} "
+                            f"(bars={len(frame)}, mode={feed_mode}, spread={micro['spread_bps']:.2f}bps, obi5={micro['obi_top5']:+.2f})"
+                        )
+                        if settings.mode in {"ALERT_ONLY", "PAPER"} and not frame.empty:
+                            sim_closed = reconcile_simulated_alert_trades(
+                                frame,
+                                journal=TradeAnalysisJournal(),
+                                cfg=settings,
+                                symbol=args.symbol,
+                                mode=settings.mode,
+                                risk_state=DailyRiskState(),
+                                send_notifications=(settings.mode == "ALERT_ONLY"),
+                            )
+                            for ct in sim_closed:
+                                print(
+                                    f"\n[{now_dt.strftime('%H:%M:%S')}] [{settings.mode} TRADE CLOSED - {ct.get('outcome_label')}] "
+                                    f"{ct.get('direction')} {ct.get('symbol')} | "
+                                    f"Net P&L: ${float(ct.get('net_pnl_usd') or 0.0):+.4f} "
+                                    f"({ct.get('realized_r', 0.0):+.2f}R) via {ct.get('exit_reason')}"
+                                )
+
+                        def _pre_entry_gate(_direction: str, _entry: float):
+                            if news_blocked:
+                                return False, f"NEWS_BLACKOUT: {news_reason}"
+                            if feed_mode == "WS":
+                                ok_sp, sp_reason, _ = feed.check_spread_gate(
+                                    max_spread_bps=max_spread_bps,
+                                    max_book_age_sec=max_book_age,
+                                )
+                                if not ok_sp:
+                                    return False, sp_reason
+                            return True, "OK"
+
+                        extra_snap = {
+                            "feed_mode": feed_mode,
+                            "ws_connected": bool(micro["ws_connected"]),
+                            "spread_bps": micro["spread_bps"],
+                            "obi_top5": micro["obi_top5"],
+                            "news_blackout": news_blocked,
+                            "total_reconnects": micro["total_reconnects"],
+                        }
+                        sig = show_signal(
+                            frame,
+                            args.equity,
+                            reserve_alert=True,
+                            strategy=args.strategy,
+                            pre_entry_gate=_pre_entry_gate,
+                            extra_snapshot=extra_snap,
+                        )
+                        if sig.direction in {"LONG", "SHORT"}:
+                            if sig.direction != last_direction:
+                                last_direction = sig.direction
+                                alert_mode = "LIVE ORDER SUBMITTED" if settings.mode == "LIVE" else f"{settings.mode} Simulated"
+                                print(f"\n*** ALERT: New {sig.direction} signal confirmed at {cur_ts}! ({alert_mode}) ***\n")
+
+                    if executor and settings.mode == "LIVE" and cur_price > 0:
+                        stale = executor.cancel_stale_orders(max_age_minutes=5)
+                        if stale:
+                            print(f"\n[{now_dt.strftime('%H:%M:%S')}] Auto-cancelled {len(stale)} stale unfilled limit order(s).")
+                        ratchet_msg = executor.manage_open_positions(cur_price)
+                        if ratchet_msg:
+                            print(f"\n[{now_dt.strftime('%H:%M:%S')}] {ratchet_msg}")
+                        executor.reconcile_closed_trades(candles=frame if not frame.empty else None)
+
+                    if (now_epoch - last_status_write) >= 5.0:
+                        last_status_write = now_epoch
+                        try:
+                            status_env = os.getenv("LIVE_STATUS_PATH", "").strip()
+                            live_status_path = Path(status_env) if status_env else (Path("data") / "ws_shadow_status.json")
+                            f_stat = feed.get_status()
+                            live_status_data = {
+                                "updated_at": now_dt.isoformat(),
+                                "ws_connected": bool(micro["ws_connected"]),
+                                "feed_mode": feed_mode,
+                                "last_msg_age_sec": micro["last_msg_age_sec"],
+                                "spread_bps": micro["spread_bps"],
+                                "obi_top5": micro["obi_top5"],
+                                "bid": micro["best_bid"],
+                                "ask": micro["best_ask"],
+                                "price": cur_price or micro["latest_price"],
+                                "mark_price": micro["mark_price"],
+                                "completed_1m": f_stat.get("completed_1m_bars", 0),
+                                "completed_5m": f_stat.get("completed_5m_bars", 0),
+                                "total_reconnects": micro["total_reconnects"],
+                                "news_blackout": news_blocked,
+                                "readiness_state": f_stat.get("readiness_state", "UNKNOWN"),
+                                "status_line": (
+                                    f"Mode={feed_mode} | Price ${cur_price or micro['latest_price']:.2f} | "
+                                    f"Spread {micro['spread_bps']:.2f}bps | OBI5 {micro['obi_top5']:+.2f} | "
+                                    f"{args.symbol} ({settings.mode})"
+                                ),
+                            }
+                            live_status_path.parent.mkdir(parents=True, exist_ok=True)
+                            with open(live_status_path, "w", encoding="utf-8") as f_live:
+                                json.dump(live_status_data, f_live, indent=2)
+                        except Exception:
+                            pass
+                except DeltaCandleError as exc:
+                    print(f"\n[{now_dt.strftime('%H:%M:%S')}] REST fallback data unavailable: {exc}")
+                except Exception as exc:
+                    print(f"\n[{now_dt.strftime('%H:%M:%S')}] watch-ws loop glitch: {exc}")
+
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            print("\nWebSocket runner stopped by user.")
+        finally:
+            feed.stop()
 
     elif args.command == "paper-live":
         from config.orb_settings import ORBSettings

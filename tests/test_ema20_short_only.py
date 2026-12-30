@@ -190,3 +190,47 @@ def test_fixed_sl_usd_sets_exact_stop_distance():
     assert "no trailing" in sig.reason
 
 
+def test_disable_ema_exit_holds_short_on_closes_above_ema20():
+    cfg = _make_cfg(ema20_disable_ema_exit=True, ema20_fixed_sl_usd=10.0, enable_multi_stage_exits=False)
+    df_two = _make_df([3627.0] * 30 + [3630.5, 3631.5], spread=1.5)
+    sig = evaluate_ema20_crossover(df_two, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "CLOSE_ABOVE_EMA20_NO_ENTRY"
+
+    # Entry below EMA20 still fires cleanly and notes pure bracket / no EMA exit
+    df_entry = _make_df([3628.0] * 30 + [3625.5, 3624.0], spread=1.5)
+    sig_in = evaluate_ema20_crossover(df_entry, cfg, equity=10000.0)
+    assert sig_in.direction == "SHORT"
+    assert "pure bracket / no EMA exit" in sig_in.reason
+    assert "CHOP14=" in sig_in.reason
+
+
+def test_liqgate_blocks_high_chop_14():
+    cfg = _make_cfg(ema20_max_chop_14=61.8, ema20_min_15m_adx=0.0, ema20_min_atr_usd=1.0, ema20_max_extension_atr=2.0)
+    # High-wick oscillating candles yield large TR sum relative to 14-bar range -> CHOP(14) > 61.8
+    closes = [3628.0] * 28 + [3628.5, 3627.5, 3627.0, 3626.0]
+    df = _make_df(closes, spread=3.5)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "HIGH_CHOP_14"
+
+
+def test_liqgate_blocks_low_1h_volume_ratio():
+    cfg = _make_cfg(ema20_min_1h_volume_ratio=0.50, ema20_min_15m_adx=0.0, ema20_min_atr_usd=1.0, ema20_max_extension_atr=2.0, ema20_min_volume_ratio=0.0)
+    # 8 full hours (96 5m bars): hours 0..6 have vol=1000 per 5m bar, hour 7 (completed at 18:00) has vol=100 -> 0.10x < 0.50x
+    n_bars = 96
+    vols = [1000] * 84 + [100] * 12
+    closes = [3628.0] * 94 + [3625.5, 3624.0]
+    df = _make_df(closes, spread=1.5, start="2026-12-28 10:00", volumes=vols)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "LOW_1H_VOLUME_RATIO"
+
+
+def test_liqgate_blocks_atr_below_2_usd():
+    cfg = _make_cfg(ema20_min_atr_usd=2.0, ema20_min_15m_adx=0.0)
+    # spread=0.9 -> TR=1.8 < $2.00 ATR floor
+    df = _make_df([3628.0] * 30 + [3626.5, 3626.0], spread=0.9)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "LOW_VOLATILITY_CHOP"

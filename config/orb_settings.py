@@ -116,14 +116,24 @@ class ORBSettings:
     breakeven_trigger_r: float = _float("BREAKEVEN_TRIGGER_R", 0.8)
     enable_stagnant_breakeven: bool = os.getenv("ENABLE_STAGNANT_BREAKEVEN", "false").lower() == "true"
     ema20_exit_confirm_bars: int = _int("EMA20_EXIT_CONFIRM_BARS", 2)
+    ema20_disable_ema_exit: bool = os.getenv("EMA20_DISABLE_EMA_EXIT", "false").lower() == "true"
+    ema20_min_atr_usd: float = _float("EMA20_MIN_ATR_USD", 1.50)
     ema20_min_15m_adx: float = _float("EMA20_MIN_15M_ADX", 20.0)
     ema20_max_extension_atr: float = _float("EMA20_MAX_EXTENSION_ATR", 1.5)
     ema20_min_volume_ratio: float = _float("EMA20_MIN_VOLUME_RATIO", 0.0)
+    ema20_min_1h_volume_ratio: float = _float("EMA20_MIN_1H_VOLUME_RATIO", 0.0)
+    ema20_max_chop_14: float = _float("EMA20_MAX_CHOP_14", 0.0)
     ema20_skip_hours_ist: str = os.getenv("EMA20_SKIP_HOURS_IST", "").strip()
     ema20_fixed_sl_usd: float = _float("EMA20_FIXED_SL_USD", 0.0)
     exit_trail_mode: str = os.getenv("EXIT_TRAIL_MODE", "LADDER").upper()
     profit_lock_trigger_r: float = _float("PROFIT_LOCK_TRIGGER_R", 1.5)
     profit_lock_r: float = _float("PROFIT_LOCK_R", 0.75)
+    ws_max_spread_bps: float = _float("MAX_SPREAD_BPS", 5.0)
+    ws_book_max_age_seconds: float = _float("WS_BOOK_MAX_AGE_SECONDS", 5.0)
+    ws_stale_fallback_seconds: float = _float("WS_STALE_FALLBACK_SECONDS", 15.0)
+    enable_usd_news_blackout: bool = os.getenv("ENABLE_USD_NEWS_BLACKOUT", "false").lower() == "true"
+    news_blackout_buffer_minutes: int = _int("NEWS_BLACKOUT_BUFFER_MINUTES", 15)
+    news_blackout_cache_path: Path = Path(os.getenv("NEWS_BLACKOUT_CACHE_PATH", "").strip() or (ROOT / "data" / "news_blackout_cache.json"))
     close_at_eod: Optional[bool] = None
     long_only: bool = os.getenv("STRATEGY_LONG_ONLY", "false").lower() == "true"
     state_path: Path = Path(os.getenv("ORB_STATE_PATH", "").strip() or (ROOT / "data" / "orb_risk_state.json"))
