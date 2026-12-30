@@ -153,3 +153,33 @@ def test_usd_news_cache_filters_high_impact_and_fails_open(tmp_path):
     # Network error -> fail-open (never raises)
     with patch("market_data.news_provider.requests.get", side_effect=RuntimeError("timeout")):
         assert cache.refresh_if_needed(force=True, now_epoch=base_epoch + 99999) is False
+
+
+def test_ws_error_frame_not_counted_healthy_and_rest_l2_refresh():
+    feed = _make_feed()
+    feed._ws_connected = True
+    feed._handle_raw_message(
+        json.dumps({"type": "error", "message": "Subscription forbidden: Invalid channel array"}),
+        now_epoch=500.0,
+    )
+    assert feed.is_ws_healthy(stale_seconds=15.0, min_healthy_frames=1, now_epoch=501.0) is False
+    assert "Invalid channel array" in (feed._last_error or "")
+
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = {
+        "success": True,
+        "result": {
+            "symbol": "XAUTUSD",
+            "buy": [{"size": 3000, "price": "3547.00"}, {"size": 2000, "price": "3546.99"}],
+            "sell": [{"size": 1000, "price": "3547.05"}, {"size": 1000, "price": "3547.10"}],
+        },
+    }
+    with patch("market_data.delta_live_feed.requests.get", return_value=mock_resp):
+        ok = feed.refresh_l2_orderbook_rest(depth=5)
+    assert ok is True
+    snap = feed.get_microstructure_snapshot()
+    assert snap["best_bid"] == 3547.00
+    assert snap["best_ask"] == 3547.05
+    assert snap["spread_bps"] > 0
+    assert snap["obi_top5"] > 0
+

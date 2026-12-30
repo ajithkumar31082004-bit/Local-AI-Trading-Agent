@@ -453,7 +453,8 @@ class DeltaLiveMarketDataFeed:
                     backoff = 1.0
                     logger.info("Connected to Delta WebSocket. Subscribing to channels for %s...", self.symbol)
 
-                    # Send subscription payload (including 1m candles + L2 orderbook)
+                    # Send subscription payload (l2_orderbook deprecated Oct 31 2026 on old endpoint;
+                    # top-5 depth uses REST /v2/l2orderbook/{symbol}?depth=5 alongside WS v2/ticker quotes)
                     sub_msg = {
                         "type": "subscribe",
                         "payload": {
@@ -461,7 +462,6 @@ class DeltaLiveMarketDataFeed:
                                 {"name": "v2/ticker", "symbols": [self.symbol]},
                                 {"name": "candlestick_1m", "symbols": [self.symbol]},
                                 {"name": "candlestick_5m", "symbols": [self.symbol]},
-                                {"name": "l2_orderbook", "symbols": [self.symbol]},
                                 {"name": "all_trades", "symbols": [self.symbol]},
                             ]
                         },
@@ -498,6 +498,25 @@ class DeltaLiveMarketDataFeed:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, max_backoff)
 
+    def refresh_l2_orderbook_rest(self, depth: int = 5) -> bool:
+        """Fetch top-N L2 orderbook snapshot via REST /v2/l2orderbook/{symbol}?depth=N."""
+        url = f"{self.rest_url}/v2/l2orderbook/{self.symbol}"
+        try:
+            resp = requests.get(url, params={"depth": int(depth)}, timeout=5)
+            if resp.status_code != 200:
+                logger.debug("REST L2 orderbook HTTP %s for %s", resp.status_code, self.symbol)
+                return False
+            payload = resp.json()
+            result = payload.get("result") if isinstance(payload, dict) else None
+            if not isinstance(result, dict):
+                return False
+            result.setdefault("symbol", self.symbol)
+            self._process_l2_orderbook(result)
+            return True
+        except Exception as exc:
+            logger.debug("REST L2 orderbook refresh failed for %s: %s", self.symbol, exc)
+            return False
+
     def _handle_raw_message(self, raw_msg: str, now_epoch: Optional[float] = None) -> None:
         """Parse incoming WebSocket JSON messages."""
         try:
@@ -511,10 +530,17 @@ class DeltaLiveMarketDataFeed:
         msg_type = data.get("type")
         channel = data.get("channel") or msg_type
 
-        # Update stream liveness on any valid JSON message from the exchange
+        if msg_type == "error":
+            err_msg = str(data.get("message") or data)
+            with self._lock:
+                self._last_error = f"WS error: {err_msg}"
+            logger.warning("Delta WebSocket error frame: %s", err_msg)
+            return
+
+        # Update stream liveness on any valid non-error JSON message from the exchange
         with self._lock:
             self._last_ws_msg_epoch = now_ts
-            if msg_type not in ("subscriptions", "error"):
+            if msg_type not in ("subscriptions",):
                 self._consecutive_healthy_frames += 1
 
         if msg_type in ("pong", "ping", "heartbeat", "subscriptions"):

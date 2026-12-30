@@ -730,6 +730,7 @@ def main():
                             if news_blocked:
                                 return False, f"NEWS_BLACKOUT: {news_reason}"
                             if feed_mode == "WS":
+                                feed.refresh_l2_orderbook_rest(depth=5)
                                 ok_sp, sp_reason, _ = feed.check_spread_gate(
                                     max_spread_bps=max_spread_bps,
                                     max_book_age_sec=max_book_age,
@@ -771,6 +772,8 @@ def main():
 
                     if (now_epoch - last_status_write) >= 5.0:
                         last_status_write = now_epoch
+                        feed.refresh_l2_orderbook_rest(depth=5)
+                        micro = feed.get_microstructure_snapshot(now_epoch=time.time())
                         try:
                             status_env = os.getenv("LIVE_STATUS_PATH", "").strip()
                             live_status_path = Path(status_env) if status_env else (Path("data") / "ws_shadow_status.json")
