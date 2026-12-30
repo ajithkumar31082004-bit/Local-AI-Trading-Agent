@@ -134,6 +134,7 @@ class ORBSettings:
     enable_usd_news_blackout: bool = os.getenv("ENABLE_USD_NEWS_BLACKOUT", "false").lower() == "true"
     news_blackout_buffer_minutes: int = _int("NEWS_BLACKOUT_BUFFER_MINUTES", 15)
     news_blackout_cache_path: Path = Path(os.getenv("NEWS_BLACKOUT_CACHE_PATH", "").strip() or (ROOT / "data" / "news_blackout_cache.json"))
+    allow_high_risk_pct: bool = os.getenv("ALLOW_HIGH_RISK_PCT", "false").lower() == "true"
     close_at_eod: Optional[bool] = None
     long_only: bool = os.getenv("STRATEGY_LONG_ONLY", "false").lower() == "true"
     state_path: Path = Path(os.getenv("ORB_STATE_PATH", "").strip() or (ROOT / "data" / "orb_risk_state.json"))
@@ -228,8 +229,11 @@ def validate_settings(cfg: ORBSettings) -> None:
     if getattr(cfg, "paper_initial_equity", 10000.0) <= 0:
         raise ConfigurationError(f"paper_initial_equity must be positive, got {cfg.paper_initial_equity}")
 
-    if cfg.risk_pct <= 0 or cfg.risk_pct > 5.0:
-        raise ConfigurationError(f"risk_pct must be between 0.01% and 5.0%, got {cfg.risk_pct}%")
+    max_allowed_risk_pct = 10.0 if getattr(cfg, "allow_high_risk_pct", False) else 5.0
+    if cfg.risk_pct <= 0 or cfg.risk_pct > max_allowed_risk_pct:
+        raise ConfigurationError(
+            f"risk_pct must be between 0.01% and {max_allowed_risk_pct:.1f}%, got {cfg.risk_pct}%"
+        )
 
     if cfg.daily_loss_limit_pct <= 0 or cfg.daily_loss_limit_pct > 20.0:
         raise ConfigurationError(f"daily_loss_limit_pct must be between 0.1% and 20.0%, got {cfg.daily_loss_limit_pct}%")

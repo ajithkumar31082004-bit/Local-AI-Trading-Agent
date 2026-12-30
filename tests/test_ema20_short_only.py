@@ -234,3 +234,21 @@ def test_liqgate_blocks_atr_below_2_usd():
     sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
     assert sig.direction == "NO TRADE"
     assert sig.checklist_reasons.get("ema20_crossover") == "LOW_VOLATILITY_CHOP"
+
+
+def test_allow_high_risk_pct_opt_in_validation():
+    from config.orb_settings import ORBSettings, ConfigurationError, validate_settings
+
+    # Default (allow_high_risk_pct=False): > 5.0% MUST raise ConfigurationError
+    c_default = ORBSettings(mode="PAPER", risk_pct=9.5, allow_high_risk_pct=False)
+    with pytest.raises(ConfigurationError):
+        validate_settings(c_default)
+
+    # Explicit opt-in (allow_high_risk_pct=True): up to 10.0% allowed, > 10.0% still blocked
+    c_opt_in = ORBSettings(mode="PAPER", risk_pct=10.0, allow_high_risk_pct=True)
+    validate_settings(c_opt_in)
+
+    c_too_high = ORBSettings(mode="PAPER", risk_pct=10.5, allow_high_risk_pct=True)
+    with pytest.raises(ConfigurationError):
+        validate_settings(c_too_high)
+
