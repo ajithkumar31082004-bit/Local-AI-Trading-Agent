@@ -1011,3 +1011,22 @@ def get_paper_summary_endpoint(
 
     return get_paper_summary(recent_limit=recent_limit)
 
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def get_live_dashboard() -> HTMLResponse:
+    """Serve the real-time XAUTUSD live+paper+WS dashboard (data requires Bearer API key)."""
+    from services.live_dashboard import LIVE_DASHBOARD_HTML
+
+    return HTMLResponse(content=LIVE_DASHBOARD_HTML)
+
+
+@app.get("/api/live/dashboard")
+def get_live_dashboard_snapshot_endpoint(
+    token: str = Depends(verify_monitoring_auth),
+) -> Dict[str, Any]:
+    """Return authenticated, strictly read-only real-time dashboard snapshot."""
+    from services.live_dashboard import build_live_dashboard_snapshot
+
+    return build_live_dashboard_snapshot()
+
+
