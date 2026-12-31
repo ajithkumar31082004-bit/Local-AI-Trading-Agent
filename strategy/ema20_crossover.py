@@ -257,12 +257,13 @@ def evaluate_ema20_crossover(
     prev_exit_buffer = max(0.25 * prev_atr, 0.50)
     exit_confirm_bars = max(1, int(getattr(cfg, "ema20_exit_confirm_bars", 2) or 2))
     disable_ema_exit = bool(getattr(cfg, "ema20_disable_ema_exit", False))
+    allow_long = bool(getattr(cfg, "ema20_allow_long", False))
     min_atr_entry = float(getattr(cfg, "ema20_min_atr_usd", 1.50))
     min_15m_adx = float(getattr(cfg, "ema20_min_15m_adx", 20.0))
     min_1h_vol_ratio = float(getattr(cfg, "ema20_min_1h_volume_ratio", 0.0) or 0.0)
     max_chop_14 = float(getattr(cfg, "ema20_max_chop_14", 0.0) or 0.0)
 
-    if disable_ema_exit and close > ema20_current:
+    if disable_ema_exit and close > ema20_current and not allow_long:
         return Signal(
             direction="NO TRADE",
             entry=None,
@@ -279,16 +280,34 @@ def evaluate_ema20_crossover(
             strategy_name="EMA20_CROSSOVER",
         )
 
-    curr_above_buf = close > ema20_current + exit_buffer
-    if curr_above_buf:
-        if exit_confirm_bars >= 2:
-            prev_above_buf = prev_close > ema20_prev + prev_exit_buffer
-            confirmed_exit = prev_above_buf
-        else:
-            confirmed_exit = True
+    if not disable_ema_exit:
+        curr_above_buf = close > ema20_current + exit_buffer
+        if curr_above_buf:
+            if exit_confirm_bars >= 2:
+                prev_above_buf = prev_close > ema20_prev + prev_exit_buffer
+                confirmed_exit = prev_above_buf
+            else:
+                confirmed_exit = True
 
-        if confirmed_exit:
-            is_crossover = prev_close <= ema20_prev
+            if confirmed_exit:
+                is_crossover = prev_close <= ema20_prev
+                return Signal(
+                    direction="NO TRADE",
+                    entry=None,
+                    sl=None,
+                    tp=None,
+                    r_multiple=0.0,
+                    reason=(
+                        f"EMA{ema_period} {exit_confirm_bars}-bar confirmed close above buffer "
+                        f"({close:.2f} > {ema20_current + exit_buffer:.2f}, EMA={ema20_current:.2f}, buf={exit_buffer:.2f})"
+                        f"{' [CROSSOVER]' if is_crossover else ''}: "
+                        f"Strict SHORT-ONLY mode — close any open SHORT immediately; never open LONG."
+                    ),
+                    checklist=checklist,
+                    timestamp=str(df.index[-1]),
+                    checklist_reasons={"ema20_crossover": "CLOSE_ABOVE_EMA20_EXIT_SHORT"},
+                    strategy_name="EMA20_CROSSOVER",
+                )
             return Signal(
                 direction="NO TRADE",
                 entry=None,
@@ -296,53 +315,46 @@ def evaluate_ema20_crossover(
                 tp=None,
                 r_multiple=0.0,
                 reason=(
-                    f"EMA{ema_period} {exit_confirm_bars}-bar confirmed close above buffer "
-                    f"({close:.2f} > {ema20_current + exit_buffer:.2f}, EMA={ema20_current:.2f}, buf={exit_buffer:.2f})"
-                    f"{' [CROSSOVER]' if is_crossover else ''}: "
-                    f"Strict SHORT-ONLY mode — close any open SHORT immediately; never open LONG."
+                    f"NO TRADE: 1st 5m close above EMA{ema_period} buffer "
+                    f"({close:.2f} > {ema20_current + exit_buffer:.2f}, awaiting bar 2/{exit_confirm_bars}). "
+                    f"Holding any open SHORT to filter single-bar spikes."
                 ),
                 checklist=checklist,
                 timestamp=str(df.index[-1]),
-                checklist_reasons={"ema20_crossover": "CLOSE_ABOVE_EMA20_EXIT_SHORT"},
+                checklist_reasons={"ema20_crossover": "EXIT_CONFIRM_PENDING_HOLD_SHORT"},
                 strategy_name="EMA20_CROSSOVER",
             )
-        return Signal(
-            direction="NO TRADE",
-            entry=None,
-            sl=None,
-            tp=None,
-            r_multiple=0.0,
-            reason=(
-                f"NO TRADE: 1st 5m close above EMA{ema_period} buffer "
-                f"({close:.2f} > {ema20_current + exit_buffer:.2f}, awaiting bar 2/{exit_confirm_bars}). "
-                f"Holding any open SHORT to filter single-bar spikes."
-            ),
-            checklist=checklist,
-            timestamp=str(df.index[-1]),
-            checklist_reasons={"ema20_crossover": "EXIT_CONFIRM_PENDING_HOLD_SHORT"},
-            strategy_name="EMA20_CROSSOVER",
-        )
-    elif close > ema20_current:
-        return Signal(
-            direction="NO TRADE",
-            entry=None,
-            sl=None,
-            tp=None,
-            r_multiple=0.0,
-            reason=(
-                f"NO TRADE: 5m close inside EMA{ema_period} exit buffer "
-                f"({ema20_current:.2f} < {close:.2f} <= {ema20_current + exit_buffer:.2f}, buf={exit_buffer:.2f}). "
-                f"Holding any open SHORT to avoid fee-bleed whipsaws."
-            ),
-            checklist=checklist,
-            timestamp=str(df.index[-1]),
-            checklist_reasons={"ema20_crossover": "INSIDE_EXIT_BUFFER_HOLD_SHORT"},
-            strategy_name="EMA20_CROSSOVER",
-        )
+        elif close > ema20_current:
+            return Signal(
+                direction="NO TRADE",
+                entry=None,
+                sl=None,
+                tp=None,
+                r_multiple=0.0,
+                reason=(
+                    f"NO TRADE: 5m close inside EMA{ema_period} exit buffer "
+                    f"({ema20_current:.2f} < {close:.2f} <= {ema20_current + exit_buffer:.2f}, buf={exit_buffer:.2f}). "
+                    f"Holding any open SHORT to avoid fee-bleed whipsaws."
+                ),
+                checklist=checklist,
+                timestamp=str(df.index[-1]),
+                checklist_reasons={"ema20_crossover": "INSIDE_EXIT_BUFFER_HOLD_SHORT"},
+                strategy_name="EMA20_CROSSOVER",
+            )
+
+    cand_dir: Optional[str] = None
+    if close < ema20_current:
+        cand_dir = "SHORT"
+    elif allow_long and close > ema20_current:
+        cand_dir = "LONG"
 
     direction = None
     is_crossover = False
-    if close < ema20_current:
+    adx_15m_val: Optional[float] = None
+    chop_14_val: Optional[float] = None
+    vol_1h_val: Optional[float] = None
+
+    if cand_dir is not None:
         # Respect ORB_SKIP_WEEKENDS for new entries (exits above are still allowed)
         if getattr(cfg, "skip_weekends", False) and isinstance(df.index, pd.DatetimeIndex):
             bar_dt = df.index[-1].tz_convert(ZoneInfo(cfg.timezone))
@@ -388,7 +400,7 @@ def evaluate_ema20_crossover(
                     strategy_name="EMA20_CROSSOVER",
                 )
 
-        # Chop / volatility entry filter: require ATR(14) >= $1.50 and negative 3-bar EMA20 slope
+        # Chop / volatility entry filter: require ATR(14) >= min_atr_entry and aligned 3-bar EMA20 slope
         if has_ohlc and atr < min_atr_entry:
             return Signal(
                 direction="NO TRADE",
@@ -397,7 +409,7 @@ def evaluate_ema20_crossover(
                 tp=None,
                 r_multiple=0.0,
                 reason=(
-                    f"NO TRADE: low-volatility chop filter blocked SHORT "
+                    f"NO TRADE: low-volatility chop filter blocked {cand_dir} "
                     f"(5m ATR({atr_period})=${atr:.2f} < ${min_atr_entry:.2f})."
                 ),
                 checklist=checklist,
@@ -405,7 +417,7 @@ def evaluate_ema20_crossover(
                 checklist_reasons={"ema20_crossover": "LOW_VOLATILITY_CHOP"},
                 strategy_name="EMA20_CROSSOVER",
             )
-        if ema20_slope >= 0:
+        if cand_dir == "SHORT" and ema20_slope >= 0:
             return Signal(
                 direction="NO TRADE",
                 entry=None,
@@ -421,9 +433,24 @@ def evaluate_ema20_crossover(
                 checklist_reasons={"ema20_crossover": "EMA20_SLOPE_NOT_NEGATIVE"},
                 strategy_name="EMA20_CROSSOVER",
             )
+        if cand_dir == "LONG" and ema20_slope <= 0:
+            return Signal(
+                direction="NO TRADE",
+                entry=None,
+                sl=None,
+                tp=None,
+                r_multiple=0.0,
+                reason=(
+                    f"NO TRADE: EMA{ema_period} 3-bar slope is not positive "
+                    f"({ema20_slope:+.4f} <= 0); skipping counter-drift LONG."
+                ),
+                checklist=checklist,
+                timestamp=str(df.index[-1]),
+                checklist_reasons={"ema20_crossover": "EMA20_SLOPE_NOT_POSITIVE"},
+                strategy_name="EMA20_CROSSOVER",
+            )
 
         # Completed 15m ADX(14) >= 20 chop filter (zero look-ahead via shift(1))
-        adx_15m_val: Optional[float] = None
         if has_ohlc and min_15m_adx > 0 and isinstance(df.index, pd.DatetimeIndex):
             r15 = df.resample("15min").agg({
                 "Open": "first", "High": "max", "Low": "min", "Close": "last"
@@ -456,7 +483,7 @@ def evaluate_ema20_crossover(
                         tp=None,
                         r_multiple=0.0,
                         reason=(
-                            f"NO TRADE: 15m ADX(14) too weak for SHORT "
+                            f"NO TRADE: 15m ADX(14) too weak for {cand_dir} "
                             f"({adx_15m:.1f} < {min_15m_adx:.1f}); skipping choppy market."
                         ),
                         checklist=checklist,
@@ -466,7 +493,6 @@ def evaluate_ema20_crossover(
                     )
 
         # Liquidity gate 1: 5m Choppiness Index(14) < max_chop_14 (completed 5m bars)
-        chop_14_val: Optional[float] = None
         if has_ohlc and len(df) >= 15:
             tr_sum_14 = tr.rolling(window=14, min_periods=14).sum().iloc[-1]
             hh_14 = highs.rolling(window=14, min_periods=14).max().iloc[-1]
@@ -482,7 +508,7 @@ def evaluate_ema20_crossover(
                 tp=None,
                 r_multiple=0.0,
                 reason=(
-                    f"NO TRADE: 5m Choppiness Index(14) too high for SHORT "
+                    f"NO TRADE: 5m Choppiness Index(14) too high for {cand_dir} "
                     f"({chop_14_val:.1f} >= {max_chop_14:.1f}); skipping choppy sideways range."
                 ),
                 checklist=checklist,
@@ -492,7 +518,6 @@ def evaluate_ema20_crossover(
             )
 
         # Liquidity gate 2: strictly completed 1h volume ratio >= min_1h_vol_ratio
-        vol_1h_val: Optional[float] = None
         if "Volume" in df.columns and isinstance(df.index, pd.DatetimeIndex):
             r1h = df["Volume"].resample("1h", label="left", closed="left").sum()
             if len(r1h) >= 7:
@@ -512,7 +537,7 @@ def evaluate_ema20_crossover(
                 tp=None,
                 r_multiple=0.0,
                 reason=(
-                    f"NO TRADE: completed 1h volume ratio too low for SHORT "
+                    f"NO TRADE: completed 1h volume ratio too low for {cand_dir} "
                     f"({vol_1h_val:.2f}x < {min_1h_vol_ratio:.2f}x prior 20h avg); skipping dead liquidity."
                 ),
                 checklist=checklist,
@@ -521,11 +546,13 @@ def evaluate_ema20_crossover(
                 strategy_name="EMA20_CROSSOVER",
             )
 
-        # Max extension cap: avoid chasing stretched moves far below 5m EMA20
+        # Max extension cap: avoid chasing stretched moves far from 5m EMA20
         max_ext_atr = float(getattr(cfg, "ema20_max_extension_atr", 1.5))
         if has_ohlc and max_ext_atr > 0 and atr > 1e-9:
-            ext_atr = (ema20_current - close) / atr
+            ext_atr = ((ema20_current - close) if cand_dir == "SHORT" else (close - ema20_current)) / atr
             if ext_atr > max_ext_atr:
+                rel_word = "below" if cand_dir == "SHORT" else "above"
+                code = "OVEREXTENDED_BELOW_EMA20" if cand_dir == "SHORT" else "OVEREXTENDED_ABOVE_EMA20"
                 return Signal(
                     direction="NO TRADE",
                     entry=None,
@@ -533,12 +560,12 @@ def evaluate_ema20_crossover(
                     tp=None,
                     r_multiple=0.0,
                     reason=(
-                        f"NO TRADE: price overextended below EMA{ema_period} "
-                        f"({ext_atr:.2f} ATR > {max_ext_atr:.2f} ATR); skipping chase SHORT."
+                        f"NO TRADE: price overextended {rel_word} EMA{ema_period} "
+                        f"({ext_atr:.2f} ATR > {max_ext_atr:.2f} ATR); skipping chase {cand_dir}."
                     ),
                     checklist=checklist,
                     timestamp=str(df.index[-1]),
-                    checklist_reasons={"ema20_crossover": "OVEREXTENDED_BELOW_EMA20"},
+                    checklist_reasons={"ema20_crossover": code},
                     strategy_name="EMA20_CROSSOVER",
                 )
 
@@ -554,7 +581,7 @@ def evaluate_ema20_crossover(
                     tp=None,
                     r_multiple=0.0,
                     reason=(
-                        f"NO TRADE: 5m volume ratio too low for SHORT "
+                        f"NO TRADE: 5m volume ratio too low for {cand_dir} "
                         f"({curr_vol_ratio:.2f}x < {min_vol_ratio:.2f}x prior 20-bar avg)."
                     ),
                     checklist=checklist,
@@ -563,8 +590,8 @@ def evaluate_ema20_crossover(
                     strategy_name="EMA20_CROSSOVER",
                 )
 
-        direction = "SHORT"
-        is_crossover = prev_close >= ema20_prev
+        direction = cand_dir
+        is_crossover = (prev_close >= ema20_prev) if cand_dir == "SHORT" else (prev_close <= ema20_prev)
 
     if direction is None:
         return Signal(
@@ -654,7 +681,8 @@ def evaluate_ema20_crossover(
         quality_score += 0.07
     quality_score = min(1.0, round(quality_score, 2))
 
-    ext_str = f"{((ema20_current - close) / atr):.2f}" if (has_ohlc and atr > 1e-9) else "n/a"
+    ext_dist = (close - ema20_current) if direction == "LONG" else (ema20_current - close)
+    ext_str = f"{(ext_dist / atr):.2f}" if (has_ohlc and atr > 1e-9) else "n/a"
     vol_str = f"{(vol / max(vol_avg, 1e-6)):.2f}x" if (vol is not None and vol_avg is not None) else "n/a"
     adx_str = f"{adx_15m_val:.1f}" if adx_15m_val is not None else "n/a"
     chop_str = f"{chop_14_val:.1f}" if chop_14_val is not None else "n/a"
@@ -669,6 +697,7 @@ def evaluate_ema20_crossover(
         sl_desc = f"fixed ATR SL ({sl:.2f}, no trailing{exit_tag})"
     else:
         sl_desc = f"trailing SL ({str(getattr(cfg, 'exit_trail_mode', 'LADDER')).upper()}, initial {sl:.2f}{exit_tag})"
+    mode_label = "Bidirectional (L+S)" if allow_long else "Strict SHORT-ONLY"
 
     return Signal(
         direction=direction,
@@ -682,7 +711,7 @@ def evaluate_ema20_crossover(
             f"{' [CROSSOVER]' if is_crossover else ''}. "
             f"Why taken: ext={ext_str} ATR, slope={ema20_slope:+.4f}, vol={vol_str}, "
             f"vol1h={vol1h_str}, CHOP14={chop_str}, 15m_ADX={adx_str}, ATR5=${atr:.2f}, time={hr_str} {cfg.timezone}. "
-            f"Strict SHORT-ONLY {direction} with {sl_desc}, TP={target_price:.2f} ({net_r:.2f}R)."
+            f"{mode_label} {direction} with {sl_desc}, TP={target_price:.2f} ({net_r:.2f}R)."
         ),
         checklist=checklist,
         timestamp=str(df.index[-1]),

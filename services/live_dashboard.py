@@ -54,11 +54,13 @@ _SERVICE_UNITS = [
 
 _FILTER_LABEL_MAP = {
     "OVEREXTENDED_BELOW_EMA20": "Overextended below EMA20",
+    "OVEREXTENDED_ABOVE_EMA20": "Overextended above EMA20",
     "CLOSE_ABOVE_EMA20_NO_ENTRY": "Close above EMA20",
     "CLOSE_ABOVE_EMA20": "Close above EMA20",
     "LOW_VOLATILITY_CHOP": "Low volatility chop",
     "LOW_VOLUME_RATIO": "Low volume ratio",
     "EMA20_SLOPE_NOT_NEGATIVE": "EMA20 slope not negative",
+    "EMA20_SLOPE_NOT_POSITIVE": "EMA20 slope not positive",
     "NON_NEGATIVE_EMA20_SLOPE": "EMA20 slope not negative",
     "HIGH_CHOP_14": "High chop (CHOP14 ≥ 61.8)",
     "HIGH_CHOP": "High chop (CHOP14 ≥ 61.8)",
@@ -84,6 +86,7 @@ _NON_SECRET_CFG_KEYS = (
     "PROFIT_LOCK_R",
     "ENABLE_STAGNANT_BREAKEVEN",
     "EMA20_DISABLE_EMA_EXIT",
+    "EMA20_ALLOW_LONG",
     "EMA20_FIXED_SL_USD",
     "EMA20_MAX_EXTENSION_ATR",
     "EMA20_MIN_ATR_USD",
@@ -629,6 +632,7 @@ def _extract_safe_config(env_vals: Dict[str, str], equity: Optional[float], mark
         "profit_lock_r": _safe_float(filtered.get("PROFIT_LOCK_R"), 0.75),
         "fixed_sl_usd": fixed_sl,
         "ema20_disable_ema_exit": _safe_bool(filtered.get("EMA20_DISABLE_EMA_EXIT"), False),
+        "ema20_allow_long": _safe_bool(filtered.get("EMA20_ALLOW_LONG"), False),
         "ema20_max_extension_atr": _safe_float(filtered.get("EMA20_MAX_EXTENSION_ATR"), 1.25),
         "ema20_min_atr_usd": _safe_float(filtered.get("EMA20_MIN_ATR_USD"), 2.0),
         "ema20_min_1h_volume_ratio": _safe_float(filtered.get("EMA20_MIN_1H_VOLUME_RATIO"), 0.5),
@@ -1327,6 +1331,7 @@ LIVE_DASHBOARD_HTML = """<!doctype html>
       </tr>`).join("");
 
       $("cfg-list").innerHTML = `
+        <div class="kv-row"><span>Direction</span><span class="mono" style="color:var(--ink);">${cfg.ema20_allow_long ? "Bidirectional (LONG + SHORT)" : "SHORT-ONLY"}</span></div>
         <div class="kv-row"><span>Sizing cap</span><span class="mono" style="color:var(--ink);">${cfg.max_live_lots} lots · ${cfg.max_margin_pct_equity}% mgn · ${cfg.risk_pct}% risk</span></div>
         <div class="kv-row"><span>Daily loss brake</span><span class="mono" style="color:var(--ink);">${cfg.daily_loss_limit_pct}%</span></div>
         <div class="kv-row"><span>Exit rule</span><span class="mono" style="color:var(--ink);">Fixed $${cfg.fixed_sl_usd} SL · ${cfg.enable_multi_stage_exits ? `${esc(cfg.exit_trail_mode)} +${cfg.profit_lock_r}R @ ${cfg.profit_lock_trigger_r}R` : "Pure 2.5R TP"}</span></div>

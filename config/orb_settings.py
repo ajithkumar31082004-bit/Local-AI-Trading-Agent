@@ -117,6 +117,7 @@ class ORBSettings:
     enable_stagnant_breakeven: bool = os.getenv("ENABLE_STAGNANT_BREAKEVEN", "false").lower() == "true"
     ema20_exit_confirm_bars: int = _int("EMA20_EXIT_CONFIRM_BARS", 2)
     ema20_disable_ema_exit: bool = os.getenv("EMA20_DISABLE_EMA_EXIT", "false").lower() == "true"
+    ema20_allow_long: bool = os.getenv("EMA20_ALLOW_LONG", "false").lower() == "true"
     ema20_min_atr_usd: float = _float("EMA20_MIN_ATR_USD", 1.50)
     ema20_min_15m_adx: float = _float("EMA20_MIN_15M_ADX", 20.0)
     ema20_max_extension_atr: float = _float("EMA20_MAX_EXTENSION_ATR", 1.5)

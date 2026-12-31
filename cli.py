@@ -188,7 +188,7 @@ def show_signal(
                     trade_context["strategy_name"] = "EMA9_21_FVG"
                     trade_context["disable_trailing_sl"] = True
                 elif chosen_strat in ("EMA20", "EMA20_CROSSOVER"):
-                    trade_context["short_only"] = True
+                    trade_context["short_only"] = not bool(getattr(settings, "ema20_allow_long", False))
                     trade_context["strategy_name"] = "EMA20_CROSSOVER"
                     trade_context["disable_trailing_sl"] = not bool(getattr(settings, "enable_multi_stage_exits", False))
                 if adaptive_context is not None:

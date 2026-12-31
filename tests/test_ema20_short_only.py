@@ -252,3 +252,125 @@ def test_allow_high_risk_pct_opt_in_validation():
     with pytest.raises(ConfigurationError):
         validate_settings(c_too_high)
 
+
+def test_long_entry_blocked_by_default_short_only():
+    cfg = _make_cfg(ema20_disable_ema_exit=True, ema20_min_15m_adx=0.0)
+    # Upward cross above EMA20
+    closes = [3620.0] * 28 + [3621.0, 3622.0, 3623.0, 3624.0]
+    df = _make_df(closes, spread=2.5)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "CLOSE_ABOVE_EMA20_NO_ENTRY"
+
+
+def test_long_entry_allowed_with_fixed_sl_and_valid_geometry():
+    cfg = _make_cfg(
+        ema20_allow_long=True,
+        ema20_disable_ema_exit=True,
+        ema20_fixed_sl_usd=10.0,
+        ema20_min_15m_adx=0.0,
+        ema20_min_atr_usd=1.5,
+        ema20_max_extension_atr=1.5,
+    )
+    closes = [3620.0] * 28 + [3620.5, 3621.5, 3622.0, 3623.0]
+    df = _make_df(closes, spread=2.5)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "LONG"
+    assert sig.sl < sig.entry < sig.tp
+    assert abs(sig.entry - sig.sl) == pytest.approx(10.0, abs=1e-3)
+    assert sig.r_multiple >= 2.0
+    assert "Bidirectional (L+S)" in sig.reason
+
+
+def test_long_entry_blocks_overextended_above_ema20():
+    cfg = _make_cfg(
+        ema20_allow_long=True,
+        ema20_disable_ema_exit=True,
+        ema20_min_15m_adx=0.0,
+        ema20_max_extension_atr=1.25,
+    )
+    closes = [3620.0] * 28 + [3622.0, 3625.0, 3629.0, 3635.0]
+    df = _make_df(closes, spread=1.5)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "OVEREXTENDED_ABOVE_EMA20"
+
+
+def test_long_entry_blocks_non_positive_slope():
+    cfg = _make_cfg(
+        ema20_allow_long=True,
+        ema20_disable_ema_exit=True,
+        ema20_min_15m_adx=0.0,
+        ema20_max_extension_atr=2.0,
+    )
+    # Earlier decline keeps 3-bar EMA20 slope negative even as final bar closes above EMA20
+    closes = [3630.0] * 15 + [3628.0, 3626.0, 3624.0, 3622.0, 3620.0, 3618.0, 3616.0, 3614.0, 3612.0, 3610.0, 3608.0, 3606.0, 3604.0, 3602.0, 3600.0, 3614.8]
+    df = _make_df(closes, spread=2.5)
+    sig = evaluate_ema20_crossover(df, cfg, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("ema20_crossover") == "EMA20_SLOPE_NOT_POSITIVE"
+
+
+def test_executor_long_guard_respects_ema20_allow_long_and_protects_fvg(tmp_path):
+    from unittest.mock import MagicMock
+    from services.delta_live_executor import DeltaLiveExecutor
+
+    # Default (ema20_allow_long=False): EMA20_CROSSOVER LONG MUST be rejected
+    cfg_off = _make_cfg(
+        ema20_allow_long=False,
+        live_trading_enabled=True,
+        live_trading_acknowledged="YES",
+        kill_switch_active=False,
+        min_live_quality=0.0,
+        state_path=tmp_path / "rs_off.json",
+    )
+    ex_off = DeltaLiveExecutor(
+        cfg=cfg_off,
+        client=MagicMock(),
+        instrument_service=MagicMock(),
+        account_service=MagicMock(),
+        reconciliation_service=MagicMock(),
+        trade_journal=MagicMock(),
+    )
+    res_off = ex_off.execute_trade(
+        "XAUTUSD", "LONG", 3620.0, 3610.0, 3649.0, "2026-12-31T01:00:00Z",
+        trade_context={"strategy_name": "EMA20_CROSSOVER", "short_only": True},
+    )
+    assert res_off["success"] is False
+    assert res_off["details"]["diagnostic_code"] == "SHORT_ONLY_ENFORCED"
+
+    # ema20_allow_long=True: EMA20_CROSSOVER passes SHORT_ONLY guard (fails later in preflight mock)
+    cfg_on = _make_cfg(
+        ema20_allow_long=True,
+        live_trading_enabled=True,
+        live_trading_acknowledged="YES",
+        kill_switch_active=False,
+        min_live_quality=0.0,
+        state_path=tmp_path / "rs_on.json",
+    )
+    acc_mock = MagicMock()
+    acc_mock.get_account_state.return_value = SimpleNamespace(is_valid=True, open_positions=[])
+    ex_on = DeltaLiveExecutor(
+        cfg=cfg_on,
+        client=MagicMock(),
+        instrument_service=MagicMock(),
+        account_service=acc_mock,
+        reconciliation_service=MagicMock(),
+        trade_journal=MagicMock(),
+    )
+    ex_on.validate_preflight = MagicMock(return_value=(False, "MOCK_STOP_AT_PREFLIGHT", {}))
+    res_on = ex_on.execute_trade(
+        "XAUTUSD", "LONG", 3620.0, 3610.0, 3649.0, "2026-12-31T01:00:00Z",
+        trade_context={"strategy_name": "EMA20_CROSSOVER", "short_only": False},
+    )
+    assert res_on["error"] == "MOCK_STOP_AT_PREFLIGHT"
+
+    # EMA9_21_FVG stays strictly SHORT-ONLY even when ema20_allow_long=True
+    res_fvg = ex_on.execute_trade(
+        "XAUTUSD", "LONG", 3620.0, 3610.0, 3649.0, "2026-12-31T01:00:00Z",
+        trade_context={"strategy_name": "EMA9_21_FVG", "short_only": True},
+    )
+    assert res_fvg["success"] is False
+    assert res_fvg["details"]["diagnostic_code"] == "SHORT_ONLY_ENFORCED"
+
+

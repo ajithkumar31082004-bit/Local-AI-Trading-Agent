@@ -428,9 +428,13 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                 "details": {"diagnostic_code": "QUALITY_BELOW_MINIMUM"},
             }
 
-        # Strict SHORT-ONLY safety guard for EMA20_CROSSOVER and EMA9_21_FVG: never open LONG
+        # Strict SHORT-ONLY safety guard: EMA9_21_FVG always, EMA20_CROSSOVER unless EMA20_ALLOW_LONG=true
         if strategy_name in {"EMA20", "EMA20_CROSSOVER", "EMA9_21_FVG"}:
-            if clean_dir == "LONG":
+            allow_long_ema20 = (
+                strategy_name in {"EMA20", "EMA20_CROSSOVER"}
+                and bool(getattr(self.cfg, "ema20_allow_long", False))
+            )
+            if clean_dir == "LONG" and not allow_long_ema20:
                 logger.warning("Blocked LONG order in strict SHORT-ONLY %s mode.", strategy_name)
                 return {
                     "success": False,
@@ -438,15 +442,15 @@ class DeltaLiveExecutor(BaseExecutionEngine):
                     "status": "REJECTED",
                     "details": {"diagnostic_code": "SHORT_ONLY_ENFORCED"},
                 }
-            # If already holding SHORT, skip duplicate entry and keep dynamic trailing SL active
-            if ctx.get("short_only"):
+            # If already holding a position in the same direction, skip duplicate entry
+            if ctx.get("short_only") or allow_long_ema20:
                 acc_chk = self.account_service.get_account_state()
                 if acc_chk.is_valid and acc_chk.open_positions:
                     pos_size = int(acc_chk.open_positions[0].get("size", 0))
-                    if pos_size < 0:
+                    if (clean_dir == "SHORT" and pos_size < 0) or (clean_dir == "LONG" and pos_size > 0):
                         return {
                             "success": False,
-                            "error": "Already holding SHORT position; holding and trailing stop-loss.",
+                            "error": f"Already holding {clean_dir} position; holding and managing stop-loss.",
                             "status": "SKIPPED",
                             "details": {"diagnostic_code": "SAME_DIRECTION_HOLD"},
                         }
