@@ -176,6 +176,57 @@ def test_build_snapshot_computes_metrics_and_scrubs_secrets(tmp_path):
         ],
     )
 
+    paper_both_db = tmp_path / "ema20_paper_both.sqlite3"
+    _init_db(
+        paper_both_db,
+        [
+            {
+                "id": 1,
+                "entry_timestamp": "2027-01-02T01:00:00+00:00",
+                "exit_timestamp": "2027-01-02T02:00:00+00:00",
+                "strategy_name": "EMA20_CROSSOVER",
+                "direction": "SHORT",
+                "status": "CLOSED",
+                "entry_price": 3550.0,
+                "actual_entry_price": 3550.0,
+                "stop_loss": 3560.0,
+                "take_profit": 3525.0,
+                "lots": 2,
+                "exit_price": 3525.0,
+                "exit_reason": "TAKE_PROFIT",
+                "gross_pnl_usd": 0.05,
+                "fees_usd": 0.002,
+                "net_pnl_usd": 0.048,
+                "realized_r": 2.4,
+                "hold_minutes": 60.0,
+                "outcome_label": "WIN",
+                "signal_reason": "Short test",
+            },
+            {
+                "id": 2,
+                "entry_timestamp": "2027-01-02T03:00:00+00:00",
+                "exit_timestamp": "2027-01-02T03:30:00+00:00",
+                "strategy_name": "EMA20_CROSSOVER",
+                "direction": "LONG",
+                "status": "CLOSED",
+                "entry_price": 3540.0,
+                "actual_entry_price": 3540.0,
+                "stop_loss": 3530.0,
+                "take_profit": 3565.0,
+                "lots": 2,
+                "exit_price": 3530.0,
+                "exit_reason": "STOP_LOSS",
+                "gross_pnl_usd": -0.02,
+                "fees_usd": 0.002,
+                "net_pnl_usd": -0.022,
+                "realized_r": -1.1,
+                "hold_minutes": 30.0,
+                "outcome_label": "LOSS",
+                "signal_reason": "Long test",
+            },
+        ],
+    )
+
     ws_status = tmp_path / "ws_status.json"
     ws_status.write_text(json.dumps({"feed_mode": "WS", "ws_connected": True, "mark_price": 3517.25, "spread_bps": 0.06, "obi_top5": -0.88}))
     ws_news = tmp_path / "news.json"
@@ -185,6 +236,7 @@ def test_build_snapshot_computes_metrics_and_scrubs_secrets(tmp_path):
         env_path=env_file,
         ema20_db=ema20_db,
         paper_db=paper_db,
+        paper_both_db=paper_both_db,
         ws_db=tmp_path / "missing_ws.sqlite3",
         ws_status_path=ws_status,
         ws_news_path=ws_news,
@@ -203,10 +255,39 @@ def test_build_snapshot_computes_metrics_and_scrubs_secrets(tmp_path):
     assert snap["live_stats"]["net_usd"] == pytest.approx(0.4313, abs=0.0001)
     assert snap["paper_stats"]["closed"] == 1  # legacy HTF_SWING_BREAKOUT excluded
     assert len(snap["paper_fvg"]) == 1
+    assert len(snap["paper_both"]) == 2
+    assert snap["paper_both_stats"]["closed"] == 2
+    assert snap["paper_both_stats"]["short_closed"] == 1
+    assert snap["paper_both_stats"]["short_r"] == pytest.approx(2.4, abs=0.001)
+    assert snap["paper_both_stats"]["long_closed"] == 1
+    assert snap["paper_both_stats"]["long_r"] == pytest.approx(-1.1, abs=0.001)
     assert snap["ws_status"]["feed_mode"] == "WS"
     assert snap["config"]["max_live_lots"] == 48
     assert snap["config"]["exit_trail_mode"] == "PROFIT_LOCK"
     assert snap["next_news"]["title"] == "FOMC Minutes"
+
+
+def test_missing_paper_both_db_returns_empty_safely(tmp_path):
+    _clear_caches()
+    env_file = tmp_path / ".env.ema20_live"
+    env_file.write_text("ORB_MAX_RISK_PCT=5.0\n")
+    snap = build_live_dashboard_snapshot(
+        env_path=env_file,
+        ema20_db=tmp_path / "missing_live.sqlite3",
+        paper_db=tmp_path / "missing_paper.sqlite3",
+        paper_both_db=tmp_path / "missing_paper_both.sqlite3",
+        ws_db=tmp_path / "missing_ws.sqlite3",
+        ws_status_path=tmp_path / "missing_ws.json",
+        ws_news_path=tmp_path / "missing_news.json",
+        ema20_log=tmp_path / "missing.log",
+        fetch_exchange=False,
+        check_services=False,
+    )
+    assert snap["paper_both"] == []
+    assert snap["paper_both_stats"]["closed"] == 0
+    assert snap["paper_both_stats"]["short_closed"] == 0
+    assert snap["paper_both_stats"]["long_closed"] == 0
+
 
 
 def test_parse_filter_outcomes_splits_step1_and_today(tmp_path):

@@ -156,6 +156,9 @@ def evaluate_ema9_21_fvg(
     atr_period = int(getattr(cfg, "atr_period", 14) or 14)
     atr_vals = tr.rolling(window=atr_period, min_periods=1).mean().values
 
+    min_sl_usd = max(0.0, float(getattr(cfg, "fvg_min_sl_usd", 0.0) or 0.0))
+    max_sl_usd = max(0.0, float(getattr(cfg, "fvg_max_sl_usd", 0.0) or 0.0))
+
     # Scan strictly causally from warmup to latest bar to track confirmed swings,
     # bearish MSS, and active pending FVG limit setup (expiry + invalidation).
     last_swing_high = np.nan
@@ -209,17 +212,21 @@ def evaluate_ema9_21_fvg(
                 buf = max(0.25 * atr, 0.50)
                 sl_cand = last_swing_high + buf
                 if sl_cand > fvg_low + 0.50:
-                    pending = {
-                        "fvg_low": fvg_low,
-                        "fvg_high": fvg_high,
-                        "swing_high": last_swing_high,
-                        "sl": sl_cand,
-                        "atr": float(atr),
-                        "gap": float(gap),
-                        "created_i": i,
-                        "expires_i": i + max_wait_bars,
-                    }
-                    last_invalid_reason = None
+                    eff_sl_dist = max(sl_cand - fvg_low, fvg_low * 0.0015, min_sl_usd)
+                    if max_sl_usd > 0 and eff_sl_dist > max_sl_usd:
+                        last_invalid_reason = "FVG_SL_ABOVE_MAX_CAP"
+                    else:
+                        pending = {
+                            "fvg_low": fvg_low,
+                            "fvg_high": fvg_high,
+                            "swing_high": last_swing_high,
+                            "sl": fvg_low + eff_sl_dist,
+                            "atr": float(atr),
+                            "gap": float(gap),
+                            "created_i": i,
+                            "expires_i": i + max_wait_bars,
+                        }
+                        last_invalid_reason = None
 
     curr_e9 = float(ema9[-1])
     curr_e21 = float(ema21[-1])
@@ -254,9 +261,22 @@ def evaluate_ema9_21_fvg(
     checklist["retest_active"] = True
 
     entry = pending["fvg_low"]
-    # Stop-loss above confirmed swing high + buffer, respecting 0.15% minimum SL floor
+    # Stop-loss above confirmed swing high + buffer, respecting 0.15% floor and optional Fix 2b SL floor/cap
     min_floor = entry * 0.0015
-    sl_dist = max(pending["sl"] - entry, min_floor)
+    sl_dist = max(pending["sl"] - entry, min_floor, min_sl_usd)
+    if max_sl_usd > 0 and sl_dist > max_sl_usd:
+        return _no_trade(
+            f"NO TRADE: FVG SL distance (${sl_dist:.2f}) exceeds FVG_MAX_SL_USD (${max_sl_usd:.2f}).",
+            checklist,
+            timestamp=ts,
+            checklist_reasons={
+                "ema9_below_ema21": "PASSED",
+                "bearish_mss": "PASSED",
+                "fvg_confirmed": "PASSED",
+                "retest_active": "PASSED",
+                "rr_ok": "SL_ABOVE_MAX_CAP",
+            },
+        )
     sl = entry + sl_dist
 
     # FIXED 2.5R cost-adjusted Take-Profit (trailing SL ladder disabled for this strategy)

@@ -353,3 +353,60 @@ def test_paper_simulator_honors_profit_lock_and_fee_aware_be(tmp_path):
     assert closed_be[0]["exit_reason"] == "BREAKEVEN_SL"
     assert closed_be[0]["exit_price"] == pytest.approx(3618.61, abs=0.02)
 
+
+def test_fvg_fix2b_sl_cap_rejects_oversized_swing_high_sl():
+    # _build_mss_fvg_df confirms swingH=3627.00 at bar 40 (pivot_lb=2), so shift bars 43-44
+    # lower to create a valid FVG at fvg_low=3605.00 -> raw SL distance > $22 (> $20 cap).
+    cfg_cap = _make_cfg(fvg_min_sl_usd=10.0, fvg_max_sl_usd=20.0)
+    df = _build_mss_fvg_df(gap_size=3.0).copy()
+    df.iloc[43, df.columns.get_loc("Open")] = 3621.5
+    df.iloc[43, df.columns.get_loc("High")] = 3622.0
+    df.iloc[43, df.columns.get_loc("Low")] = 3604.0
+    df.iloc[43, df.columns.get_loc("Close")] = 3605.0
+    df.iloc[44, df.columns.get_loc("Open")] = 3605.0
+    df.iloc[44, df.columns.get_loc("High")] = 3605.0
+    df.iloc[44, df.columns.get_loc("Low")] = 3601.0
+    df.iloc[44, df.columns.get_loc("Close")] = 3602.0
+    sig = evaluate_ema9_21_fvg(df, cfg_cap, equity=10000.0)
+    assert sig.direction == "NO TRADE"
+    assert sig.checklist_reasons.get("fvg_confirmed") == "FVG_SL_ABOVE_MAX_CAP"
+
+
+def test_fvg_fix2b_sl_floor_lifts_tight_stop_to_10_usd():
+    # Build narrower setup where raw SL distance is ~$6.50, then confirm fvg_min_sl_usd=10.0 lifts SL dist to $10.00
+    rows = [(3624.0, 3625.0, 3623.0, 3624.0)] * 30
+    rows.extend([
+        (3624.0, 3624.5, 3623.0, 3624.0),  # 30
+        (3624.0, 3624.8, 3623.2, 3624.2),  # 31
+        (3624.2, 3625.0, 3623.5, 3624.5),  # 32
+        (3624.5, 3626.0, 3624.0, 3624.8),  # 33 <- swing high 3626.0
+        (3624.8, 3625.0, 3623.0, 3623.2),  # 34
+        (3623.2, 3623.8, 3621.8, 3622.0),  # 35
+        (3622.0, 3623.2, 3621.0, 3621.5),  # 36
+        (3621.5, 3622.5, 3620.5, 3621.0),  # 37
+        (3621.0, 3621.8, 3619.5, 3620.0),  # 38 <- swing low 3619.5
+        (3620.0, 3621.5, 3619.8, 3621.0),  # 39
+        (3621.0, 3622.0, 3620.5, 3621.5),  # 40
+        (3621.5, 3622.0, 3620.5, 3621.0),  # 41 (swing low confirmed)
+        (3621.0, 3621.5, 3620.0, 3620.2),  # 42 (low=3620.0)
+        (3620.2, 3620.5, 3617.5, 3618.0),  # 43 (MSS close < 3619.5)
+        (3618.0, 3618.2, 3616.5, 3617.0),  # 44 (FVG [3618.2-3620.0], gap=1.8, swingH=3626.0 -> raw SL~3626.5, dist~8.3)
+    ])
+    idx = pd.date_range("2026-12-28 10:00", periods=len(rows), freq="5min", tz="UTC")
+    df = pd.DataFrame(
+        {"Open": [r[0] for r in rows], "High": [r[1] for r in rows], "Low": [r[2] for r in rows], "Close": [r[3] for r in rows], "Volume": [20000] * len(rows)},
+        index=idx,
+    )
+    cfg_default = _make_cfg(fvg_min_sl_usd=0.0, fvg_max_sl_usd=0.0)
+    sig_def = evaluate_ema9_21_fvg(df, cfg_default, equity=10000.0)
+    assert sig_def.direction == "SHORT"
+    assert (sig_def.sl - sig_def.entry) < 9.5
+
+    cfg_fix2b = _make_cfg(fvg_min_sl_usd=10.0, fvg_max_sl_usd=20.0)
+    sig_fix = evaluate_ema9_21_fvg(df, cfg_fix2b, equity=10000.0)
+    assert sig_fix.direction == "SHORT"
+    assert (sig_fix.sl - sig_fix.entry) == pytest.approx(10.0, abs=1e-3)
+    assert sig_fix.r_multiple == 2.5
+    assert sig_fix.tp < sig_fix.entry - 25.0
+
+

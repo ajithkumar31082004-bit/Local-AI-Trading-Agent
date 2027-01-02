@@ -31,6 +31,7 @@ DATA_DIR = ROOT / "data"
 DEFAULT_EMA20_ENV_PATH = ROOT / ".env.ema20_live"
 DEFAULT_EMA20_DB = DATA_DIR / "ema20_live" / "journal.sqlite3"
 DEFAULT_PAPER_DB = DATA_DIR / "orb_journal.sqlite3"
+DEFAULT_EMA20_PAPER_BOTH_DB = DATA_DIR / "ema20_paper_both" / "journal.sqlite3"
 DEFAULT_WS_DB = DATA_DIR / "ws_shadow" / "journal.sqlite3"
 DEFAULT_WS_STATUS = DATA_DIR / "ws_shadow" / "ws_shadow_status.json"
 DEFAULT_WS_NEWS = DATA_DIR / "ws_shadow" / "news_blackout_cache.json"
@@ -46,6 +47,7 @@ _CACHES: Dict[str, Tuple[float, Any]] = {}
 
 _SERVICE_UNITS = [
     ("ema20-live", "delta-ema20-live.service"),
+    ("ema20-paper-both", "delta-ema20-paper-both.service"),
     ("live-bot", "delta-live-bot.service"),
     ("monitoring-api", "delta-monitoring-api.service"),
     ("watchdog timer", "delta-watchdog.timer"),
@@ -680,6 +682,7 @@ def build_live_dashboard_snapshot(
     env_path: Path = DEFAULT_EMA20_ENV_PATH,
     ema20_db: Path = DEFAULT_EMA20_DB,
     paper_db: Path = DEFAULT_PAPER_DB,
+    paper_both_db: Path = DEFAULT_EMA20_PAPER_BOTH_DB,
     ws_db: Path = DEFAULT_WS_DB,
     ws_status_path: Path = DEFAULT_WS_STATUS,
     ws_news_path: Path = DEFAULT_WS_NEWS,
@@ -728,6 +731,10 @@ def build_live_dashboard_snapshot(
         _format_trade(r, mark_price=mark_price, is_live=False)
         for r in _read_trades_readonly(paper_db, strategy_filter="EMA9_21_FVG")
     ]
+    paper_both_rows = [
+        _format_trade(r, mark_price=mark_price, is_live=False)
+        for r in _read_trades_readonly(paper_both_db)
+    ]
     ws_rows = [_format_trade(r, mark_price=mark_price, is_live=False) for r in _read_trades_readonly(ws_db)]
 
     # Attach open journal SL/TP onto any live exchange open position
@@ -740,6 +747,10 @@ def build_live_dashboard_snapshot(
 
     live_stats = _compute_stats(live_rows, today_ist_str)
     paper_stats = _compute_stats(paper_rows, today_ist_str)
+    paper_both_stats = _compute_stats(paper_both_rows, today_ist_str)
+    pb_closed = [t for t in paper_both_rows if t["outcome"] != "OPEN" and t["status"] == "CLOSED"]
+    pb_short = [t for t in pb_closed if t["direction"] == "SHORT"]
+    pb_long = [t for t in pb_closed if t["direction"] == "LONG"]
     ws_stats = _compute_stats(ws_rows, today_ist_str)
 
     step1_rows = [t for t in live_rows if t["id"] >= 13 and t["outcome"] != "OPEN"]
@@ -786,6 +797,14 @@ def build_live_dashboard_snapshot(
         },
         "paper_fvg": paper_rows,
         "paper_stats": paper_stats,
+        "paper_both": paper_both_rows,
+        "paper_both_stats": {
+            **paper_both_stats,
+            "short_closed": len(pb_short),
+            "short_r": round(sum(t.get("r") or 0.0 for t in pb_short), 3),
+            "long_closed": len(pb_long),
+            "long_r": round(sum(t.get("r") or 0.0 for t in pb_long), 3),
+        },
         "ws_shadow": ws_rows,
         "ws_stats": ws_stats,
         "filters": filters,
@@ -1045,6 +1064,8 @@ LIVE_DASHBOARD_HTML = """<!doctype html>
       <section class="grid two-col" id="charts-grid" aria-label="Strategy performance"></section>
 
       <section class="card" id="ws-card" style="margin-bottom:14px;" aria-label="WebSocket shadow strategy"></section>
+
+      <section class="card" id="pb-card" style="margin-bottom:14px;" aria-label="EMA20 paper L+S strategy"></section>
 
       <section class="grid two-col" aria-label="Operations and entry filters">
         <div class="card">
@@ -1321,6 +1342,37 @@ LIVE_DASHBOARD_HTML = """<!doctype html>
           </table>
         </div>`;
 
+      // Paper EMA20 (LONG + SHORT)
+      const pbs = d.paper_both_stats || {};
+      const pbRows = (d.paper_both || []).map((t) => {
+        const isOpen = t.outcome === "OPEN";
+        return `<tr class="trade-row" data-key="paper_both" data-id="${t.id}" tabindex="0" aria-label="Paper EMA20 L+S trade #${t.id} details">
+          <th scope="row">#${t.id} <span class="badge">${esc(t.direction)}</span></th>
+          <td>$${t.entry.toFixed(2)}</td>
+          <td style="color:var(--mute);font-size:12px;">$${t.sl.toFixed(2)} / $${t.tp.toFixed(2)}</td>
+          <td style="color:var(--mute);font-size:12px;">${esc((t.reason || "").replaceAll("_", " "))}</td>
+          <td class="${isOpen ? "warn" : clsS(t.r)}" style="font-weight:600;">${isOpen ? "OPEN" : fmtS(t.r, 3)}</td>
+          <td class="${isOpen ? "" : clsS(t.net)}">${isOpen ? (t.est_upnl !== null ? fmtUsdS(t.est_upnl, 4) + "*" : "—") : fmtUsdS(t.net, 4)}</td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="6" style="text-align:center;color:var(--mute);">No paper EMA20 L+S trades yet</td></tr>`;
+      $("pb-card").innerHTML = `<div class="card-head">
+          <div>
+            <h2>EMA20 Paper (LONG + SHORT)</h2>
+            <p class="mono">SHORT: ${pbs.short_closed || 0} closed (${fmtS(pbs.short_r || 0, 3)}R) · LONG: ${pbs.long_closed || 0} closed (${fmtS(pbs.long_r || 0, 3)}R)</p>
+          </div>
+          <div style="text-align:right;font-variant-numeric:tabular-nums;">
+            <div class="${clsS(pbs.total_r)}" style="font-weight:700;">${fmtS(pbs.total_r || 0, 3)}R</div>
+            <div class="kpi-label">${pbs.wins || 0}W/${pbs.losses || 0}L closed · ${pbs.open || 0} open</div>
+          </div>
+        </div>
+        <div tabindex="0" role="region" aria-labelledby="pb-cap" class="table-wrap">
+          <table class="stack" style="--l2:'Entry';--l3:'SL/TP';--l4:'Exit';--l5:'R';--l6:'Net $'">
+            <caption id="pb-cap" class="sr-only">EMA20 Paper LONG and SHORT trades</caption>
+            <thead><tr><th scope="col">Trade</th><th scope="col">Entry</th><th scope="col">SL / TP</th><th scope="col">Exit</th><th scope="col">R</th><th scope="col">Net $</th></tr></thead>
+            <tbody>${pbRows}</tbody>
+          </table>
+        </div>`;
+
       // Services
       const svcs = d.services || [];
       const activeCount = svcs.filter((s) => s.state === "active").length;
@@ -1411,7 +1463,7 @@ LIVE_DASHBOARD_HTML = """<!doctype html>
 
     // Trade detail native dialog
     const dlg = $("trade-dialog");
-    const names = { live_ema20: "Live EMA20_CROSSOVER", paper_fvg: "Paper EMA9_21_FVG", ws_shadow: "WS Shadow EMA20_CROSSOVER" };
+    const names = { live_ema20: "Live EMA20_CROSSOVER", paper_fvg: "Paper EMA9_21_FVG", paper_both: "Paper EMA20 L+S", ws_shadow: "WS Shadow EMA20_CROSSOVER" };
     function openTrade(key, id) {
       if (!lastData) return;
       const t = (lastData[key] || []).find((x) => x.id === id);
